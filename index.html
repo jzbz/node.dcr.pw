@@ -405,7 +405,7 @@ resolve_version() {
 already_installed() {
     [ -x "${BIN_DIR}/dcrd" ] || return 1
     local current
-    current=$("${BIN_DIR}/dcrd" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1) || true
+    current=$("${BIN_DIR}/dcrd" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' | head -n1) || true
     [ -n "$current" ] && [ "$current" = "${VERSION#v}" ]
 }
 
