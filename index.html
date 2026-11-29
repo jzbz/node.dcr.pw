@@ -174,23 +174,28 @@ trap 'on_error "$?" "$LINENO" "$BASH_COMMAND"' ERR
 
 cleanup() {
     local rc=$?
+    # Cleanup is best-effort: don't let a failing log write abort service
+    # recovery or secret/temp-file removal.
+    set +e
+    trap - ERR
+
+    rm -f "${BIN_DIR}/.dcrd.new" "${BIN_DIR}/.dcrctl.new" "${BIN_DIR}/.dcrwallet.new" 2>/dev/null || true
     # A failure after the node was stopped must not leave it offline. Each
     # binary is replaced atomically, so whatever is on disk is startable.
     if [ "$rc" -ne 0 ] && [ "$STOPPED_SERVICE" -eq 1 ]; then
-        log_message "Setup failed while dcrd was stopped; starting it again..."
+        log_message "Setup failed while dcrd was stopped; starting it again..." || true
         if systemctl start dcrd.service >/dev/null 2>&1; then
-            log_message "dcrd service is running again."
+            log_message "dcrd service is running again." || true
         else
-            log_message "Warning: could not restart dcrd. Inspect with: journalctl -u dcrd -e"
+            log_message "Warning: could not restart dcrd. Inspect with: journalctl -u dcrd -e" || true
         fi
     fi
-    rm -f "${BIN_DIR}/.dcrd.new" "${BIN_DIR}/.dcrctl.new" "${BIN_DIR}/.dcrwallet.new"
     # Best-effort: shut down the throwaway gpg agent and wipe the temp dir.
     if [ -n "${GNUPGHOME:-}" ] && [ -d "$GNUPGHOME" ]; then
         gpgconf --homedir "$GNUPGHOME" --kill gpg-agent >/dev/null 2>&1 || true
     fi
     if [ -n "${TMP_DIR:-}" ] && [ -d "$TMP_DIR" ]; then
-        log_message "Cleaning up temporary directory: $TMP_DIR"
+        log_message "Cleaning up temporary directory: $TMP_DIR" || true
         rm -rf "$TMP_DIR"
     fi
 }
