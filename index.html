@@ -179,7 +179,7 @@ cleanup() {
     set +e
     trap - ERR
 
-    rm -f "${BIN_DIR}/.dcrd.new" "${BIN_DIR}/.dcrctl.new" "${BIN_DIR}/.dcrwallet.new" 2>/dev/null || true
+    rm -f "${BIN_DIR}/.dcrd.new" "${BIN_DIR}/.dcrctl.new" "${BIN_DIR}/.dcrwallet.new" "${BIN_DIR}/.decred.sh.new" 2>/dev/null || true
     # A failure after the node was stopped must not leave it offline. Each
     # binary is replaced atomically, so whatever is on disk is startable.
     if [ "$rc" -ne 0 ] && [ "$STOPPED_SERVICE" -eq 1 ]; then
@@ -643,13 +643,15 @@ EOF
 }
 
 write_status_script() {
+    local staged="${TMP_DIR}/decred.sh"
+
     log_message "Creating status script at ${BIN_DIR}/decred.sh..."
     # Version line written with expansion; the rest is literal (quoted heredoc).
-    cat > "${BIN_DIR}/decred.sh" <<EOF
+    cat > "$staged" <<EOF
 #!/usr/bin/env bash
 DCRD_VERSION="${VERSION}"
 EOF
-    cat >> "${BIN_DIR}/decred.sh" <<'EOF'
+    cat >> "$staged" <<'EOF'
 set -euo pipefail
 
 cat <<'ART'
@@ -690,7 +692,8 @@ echo "  sudo journalctl -u dcrd -f" >&2
 echo "  sudo tail -f $LOG_FILE" >&2
 exit 1
 EOF
-    chmod 0755 "${BIN_DIR}/decred.sh"
+    install -m 0755 "$staged" "${BIN_DIR}/.decred.sh.new"
+    mv -f "${BIN_DIR}/.decred.sh.new" "${BIN_DIR}/decred.sh"
 }
 
 start_service() {
