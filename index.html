@@ -501,13 +501,16 @@ verify_manifest_signature() {
 # Extract the archive and locate the binaries. Runs while any existing node is
 # still up, so a bad archive never costs it downtime.
 stage_binaries() {
+    local extract_dir="${TMP_DIR}/extract"
+    mkdir -p "$extract_dir"
+
     log_message "Extracting binaries..."
-    # --no-same-owner: as root, don't preserve whatever UIDs the archive holds.
-    tar --no-same-owner -xzf "$TARBALL_PATH" -C "$TMP_DIR"
+    # --no-same-owner/--no-same-permissions: as root, don't preserve archive UIDs or mode bits.
+    tar --no-same-owner --no-same-permissions -xzf "$TARBALL_PATH" -C "$extract_dir"
 
     local found_dcrd=0 b path
     for b in dcrd dcrctl dcrwallet; do
-        path=$(find "$TMP_DIR" -type f -name "$b" -print -quit)
+        path=$(find "$extract_dir" -type f -name "$b" -print -quit)
         if [ -n "$path" ]; then
             STAGED_BINS+=("$path")
             [ "$b" = "dcrd" ] && found_dcrd=1
