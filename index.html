@@ -332,9 +332,13 @@ install_dependencies() {
         log_message "All dependencies installed successfully."
     fi
 
-    # useradd ships under a different package name on every distribution, so
-    # it is checked rather than installed: better to name it here than to
-    # fail on it halfway through the install.
+    # useradd/groupadd ship under different package names across distros, so
+    # they are checked rather than installed: better to name them here than to
+    # fail on them halfway through the install.
+    if ! group_exists "$DCR_USER"; then
+        command -v groupadd >/dev/null 2>&1 \
+            || die "'groupadd' is missing. Install it (package 'passwd', 'shadow-utils' or 'shadow') and rerun."
+    fi
     if ! id -u "$DCR_USER" >/dev/null 2>&1; then
         command -v useradd >/dev/null 2>&1 \
             || die "'useradd' is missing. Install it (package 'passwd', 'shadow-utils' or 'shadow') and rerun."
@@ -541,11 +545,24 @@ install_binaries() {
     log_message "Binaries installed successfully."
 }
 
+group_exists() {
+    if command -v getent >/dev/null 2>&1; then
+        getent group "$1" >/dev/null 2>&1
+    else
+        grep -q "^${1}:" /etc/group 2>/dev/null
+    fi
+}
+
 setup_user_and_dirs() {
+    if ! group_exists "$DCR_USER"; then
+        log_message "Creating system group '$DCR_USER'..."
+        groupadd -r "$DCR_USER"
+    fi
+
     if ! id -u "$DCR_USER" >/dev/null 2>&1; then
         log_message "Creating system user '$DCR_USER'..."
         # -M: the data directory is created below, without /etc/skel in it.
-        useradd -r -M -d "$DCR_HOME" -s /usr/sbin/nologin "$DCR_USER"
+        useradd -r -g "$DCR_USER" -M -d "$DCR_HOME" -s /usr/sbin/nologin "$DCR_USER"
     else
         log_message "User '$DCR_USER' already exists."
     fi
