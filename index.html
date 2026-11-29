@@ -395,14 +395,17 @@ resolve_version() {
     if [ -n "${DCR_VERSION:-}" ]; then
         VERSION="$DCR_VERSION"
         log_message "Using pinned version: $VERSION"
-        return 0
+    else
+        log_message "Fetching the latest Decred version..."
+        # `|| die` keeps a curl failure (e.g. a 403 rate limit) from tripping
+        # `set -e` before we can print a useful message; `jq -e` catches null.
+        VERSION=$(gh_curl "https://api.github.com/repos/${GH_REPO}/releases/latest" | jq -er '.tag_name') \
+            || die "Could not fetch the latest version tag from GitHub (rate limited? set GITHUB_TOKEN)."
+        log_message "Latest version is $VERSION"
     fi
-    log_message "Fetching the latest Decred version..."
-    # `|| die` keeps a curl failure (e.g. a 403 rate limit) from tripping
-    # `set -e` before we can print a useful message; `jq -e` catches null.
-    VERSION=$(gh_curl "https://api.github.com/repos/${GH_REPO}/releases/latest" | jq -er '.tag_name') \
-        || die "Could not fetch the latest version tag from GitHub (rate limited? set GITHUB_TOKEN)."
-    log_message "Latest version is $VERSION"
+
+    [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]] \
+        || die "Invalid version tag: '${VERSION}' (expected e.g. v2.1.5)."
 }
 
 # Returns 0 if the requested version is already installed.
@@ -652,11 +655,8 @@ write_status_script() {
     local staged="${TMP_DIR}/decred.sh"
 
     log_message "Creating status script at ${BIN_DIR}/decred.sh..."
-    # Version line written with expansion; the rest is literal (quoted heredoc).
-    cat > "$staged" <<EOF
-#!/usr/bin/env bash
-DCRD_VERSION="${VERSION}"
-EOF
+    # Header and shell-quoted version line; the rest is literal (quoted heredoc).
+    printf '#!/usr/bin/env bash\nDCRD_VERSION=%q\n' "$VERSION" > "$staged"
     cat >> "$staged" <<'EOF'
 set -euo pipefail
 
