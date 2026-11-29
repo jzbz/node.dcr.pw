@@ -347,16 +347,17 @@ install_dependencies() {
     install_sudo_if_missing
 }
 
-# This script needs root, not sudo, and runs fine without it. But minimal
-# container images ship without sudo while every command it prints assumes it,
-# so install it when it is absent -- and carry on if that does not work.
+# This script needs root, not sudo, and runs fine without it. Minimal
+# container images often ship without sudo while non-root admin hints (such as
+# decred.sh's unprivileged fallback) assume it, so install it best-effort when
+# absent -- and carry on if that does not work.
 install_sudo_if_missing() {
     command -v sudo >/dev/null 2>&1 && return 0
-    log_message "'sudo' is missing; installing it for the commands printed at the end."
+    log_message "'sudo' is missing; installing it for non-root administration."
     if install_pkgs sudo >/dev/null 2>&1 && command -v sudo >/dev/null 2>&1; then
         log_message "'sudo' installed."
     else
-        log_message "Warning: could not install sudo; run the commands below as root instead."
+        log_message "Warning: could not install sudo; run administration commands as root instead."
     fi
 }
 
