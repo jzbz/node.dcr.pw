@@ -485,13 +485,16 @@ verify_manifest_signature() {
     # Buffer gpg's status output instead of piping into `grep -q`: under
     # `pipefail`, grep exiting at the first match can SIGPIPE gpg (exit 141)
     # and spuriously fail this check on a perfectly valid signature.
-    local status_out
+    local status_out gpg_rc=0
     status_out=$(gpg --homedir "$GNUPGHOME" --batch --status-fd 1 \
-        --verify "${TMP_DIR}/manifest.txt.asc" "${TMP_DIR}/manifest.txt" 2>/dev/null) || true
+        --verify "${TMP_DIR}/manifest.txt.asc" "${TMP_DIR}/manifest.txt" 2>/dev/null) || gpg_rc=$?
 
-    # Assert a good signature that chains to the pinned *primary* key: the
-    # primary fingerprint is the last field of the VALIDSIG status line.
-    if grep -Eq "VALIDSIG .* ${DCR_RELEASE_FPR}\$" <<<"$status_out"; then
+    # Assert a clean gpg exit and a non-expired, non-revoked signature that
+    # chains to the pinned *primary* key (last field of VALIDSIG).
+    if [ "$gpg_rc" -eq 0 ] \
+        && grep -Eq '^\[GNUPG:\] GOODSIG ' <<<"$status_out" \
+        && ! grep -Eq '^\[GNUPG:\] (EXPSIG|EXPKEYSIG|REVKEYSIG|BADSIG|ERRSIG) ' <<<"$status_out" \
+        && grep -Eq "^\[GNUPG:\] VALIDSIG [0-9A-F]{40} .* ${DCR_RELEASE_FPR}\$" <<<"$status_out"; then
         log_message "Signature verification passed (signed by Decred Release)."
     else
         die "Manifest signature is INVALID or not from the pinned Decred key. Aborting."
