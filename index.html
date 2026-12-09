@@ -4,11 +4,12 @@
 # Installs and configures a Decred (dcrd) node as a hardened systemd service.
 #
 # Usage:
-#   curl -fsSL https://node.dcr.pw | sudo bash
+#   curl -fsSL https://node.dcr.pw | sudo bash     # as a non-root user
+#   curl -fsSL https://node.dcr.pw | bash          # as root (no sudo needed)
 #
 # Minimal images (LXC/Docker) often ship without curl or sudo. As root:
-#   apt-get update && apt-get install -y curl   # then run the line above
-#   wget -qO- https://node.dcr.pw | bash        # or skip curl entirely
+#   apt-get update && apt-get install -y curl      # then run the root line above
+#   wget -qO- https://node.dcr.pw | bash           # or skip curl entirely
 # sudo is installed by the script itself when it is missing.
 #
 # Optional environment overrides:
@@ -583,12 +584,87 @@ setup_user_and_dirs() {
     log_message "Data directory configured securely at $DCR_HOME"
 }
 
+# Print the container runtime name (e.g. "lxc") and return 0 when running
+# inside a container; return non-zero on bare metal or a VM.
+container_type() {
+    command -v systemd-detect-virt >/dev/null 2>&1 || return 1
+    systemd-detect-virt --container 2>/dev/null
+}
+
+# Print the major systemd version number (e.g. 252), or 0 if unknown.
+systemd_version() {
+    local v
+    v=$(systemctl --version 2>/dev/null | awk 'NR==1 {print $2}') || true
+    if [[ "${v:-}" =~ ^[0-9]+$ ]]; then
+        echo "$v"
+    else
+        echo 0
+    fi
+}
+
+# Probe whether systemd can actually apply a given set of sandbox properties
+# inside this container. Uses a transient unit running `true` so nothing is
+# left behind and `daemon-reload` is not needed.
+systemd_sandbox_works() {
+    command -v systemd-run >/dev/null 2>&1 || return 1
+    local true_bin sver
+    true_bin=$(type -P true) || return 1
+    sver=$(systemd_version)
+    local -a opts=(--quiet --wait)
+    if [ "$sver" -ge 236 ]; then
+        opts+=(--collect)
+    fi
+    systemd-run "${opts[@]}" "$@" -- "$true_bin" >/dev/null 2>&1
+}
+
 write_service() {
     local unit="/etc/systemd/system/dcrd.service"
     local staged="${TMP_DIR}/dcrd.service"
+    local use_ns_sandbox=1
+    local use_proc_sandbox=1
+    local ctype=""
+
+    if ctype=$(container_type); then
+        local sver
+        sver=$(systemd_version)
+        local -a ns_props=(
+            -p "User=${DCR_USER}"
+            -p "Group=${DCR_USER}"
+            -p NoNewPrivileges=true
+            -p ProtectSystem=strict
+            -p "ReadWritePaths=${DCR_HOME}"
+            -p ProtectHome=true
+            -p PrivateTmp=true
+            -p PrivateDevices=true
+            -p ProtectControlGroups=true
+            -p ProtectKernelModules=true
+            -p ProtectKernelTunables=true
+        )
+        if [ "$sver" -ge 242 ]; then ns_props+=(-p ProtectHostname=true); fi
+        if [ "$sver" -ge 244 ]; then ns_props+=(-p ProtectKernelLogs=true); fi
+        if [ "$sver" -ge 245 ]; then ns_props+=(-p ProtectClock=true); fi
+
+        if [ "$sver" -ge 247 ]; then
+            if systemd_sandbox_works "${ns_props[@]}" -p ProtectProc=invisible -p ProcSubset=pid; then
+                : # full hardening works inside this container
+            elif systemd_sandbox_works "${ns_props[@]}"; then
+                use_proc_sandbox=0
+                log_message "Container (${ctype}) restricts private /proc mounts; omitting ProtectProc/ProcSubset."
+            else
+                use_ns_sandbox=0
+                use_proc_sandbox=0
+                log_message "Container (${ctype}) restricts mount/namespace sandboxing; omitting mount/UTS/proc directives (enable LXC nesting for full hardening)."
+            fi
+        elif ! systemd_sandbox_works "${ns_props[@]}"; then
+            use_ns_sandbox=0
+            use_proc_sandbox=0
+            log_message "Container (${ctype}) restricts mount/namespace sandboxing; omitting mount/UTS/proc directives (enable LXC nesting for full hardening)."
+        fi
+    fi
 
     log_message "Rendering dcrd systemd unit..."
-    cat > "$staged" <<EOF
+    {
+        cat <<EOF
 [Unit]
 Description=Decred daemon (dcrd)
 Documentation=https://docs.decred.org
@@ -609,6 +685,9 @@ LimitNOFILE=65536
 
 # --- Security hardening ---
 NoNewPrivileges=true
+EOF
+        if [ "$use_ns_sandbox" -eq 1 ]; then
+            cat <<EOF
 ProtectSystem=strict
 ReadWritePaths=$DCR_HOME
 ProtectHome=true
@@ -620,9 +699,25 @@ ProtectKernelLogs=true
 ProtectKernelModules=true
 ProtectKernelTunables=true
 ProtectHostname=true
+EOF
+            if [ "$use_proc_sandbox" -eq 1 ]; then
+                cat <<'EOF'
 # /proc hardening (systemd >= 247; older versions log a warning and ignore).
 ProtectProc=invisible
 ProcSubset=pid
+EOF
+            else
+                cat <<'EOF'
+# /proc hardening omitted: container restricts private procfs mounts.
+EOF
+            fi
+        else
+            cat <<'EOF'
+# Mount/UTS/proc namespace hardening omitted: container restricts mount
+# namespaces (enable nesting in LXC and rerun for full hardening).
+EOF
+        fi
+        cat <<'EOF'
 RestrictRealtime=true
 RestrictSUIDSGID=true
 RestrictNamespaces=true
@@ -640,6 +735,7 @@ MemoryDenyWriteExecute=true
 [Install]
 WantedBy=multi-user.target
 EOF
+    } > "$staged"
 
     # Only (re)install the unit when it actually changed, so a no-op rerun
     # doesn't trigger a restart of a healthy node.
