@@ -1324,7 +1324,7 @@ probe_systemd_sandbox() {
 }
 
 render_sandbox_directives() {
-    local rw_paths="$1" deny_resources="${2:-0}"
+    local rw_paths="$1" strict_proc_and_resources="${2:-0}"
     cat <<'EOF'
 # --- Security hardening ---
 NoNewPrivileges=true
@@ -1344,11 +1344,21 @@ ProtectKernelTunables=true
 ProtectHostname=true
 EOF
         if [ "$USE_PROC_SANDBOX" -eq 1 ]; then
-            cat <<'EOF'
+            if [ "$strict_proc_and_resources" -eq 1 ]; then
+                cat <<'EOF'
 # /proc hardening (systemd >= 247; older versions log a warning and ignore).
 ProtectProc=invisible
 ProcSubset=pid
 EOF
+            else
+                cat <<'EOF'
+# /proc hardening (systemd >= 247; older versions log a warning and ignore).
+# ProcSubset=pid is omitted for Arti: secmem-proc's rustix-linux-procfs check
+# rejects subset=pid (/proc st_nlink == 2) when reading /proc/self/status, and
+# tor-memquota reads /proc/meminfo to size its memory quota.
+ProtectProc=invisible
+EOF
+            fi
         else
             cat <<'EOF'
 # /proc hardening omitted: container restricts private procfs mounts.
@@ -1370,7 +1380,7 @@ SystemCallArchitectures=native
 SystemCallErrorNumber=EPERM
 SystemCallFilter=@system-service
 EOF
-    if [ "$deny_resources" -eq 1 ]; then
+    if [ "$strict_proc_and_resources" -eq 1 ]; then
         cat <<'EOF'
 SystemCallFilter=~@privileged @resources
 EOF
@@ -1556,6 +1566,7 @@ start_or_restart_unit() {
         STOPPED_DCROXIDE=0
     fi
 
+    systemctl reset-failed "$unit" >/dev/null 2>&1 || true
     systemctl restart "$unit" || true
 
     local _
