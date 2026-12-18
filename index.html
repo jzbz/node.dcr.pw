@@ -12,7 +12,9 @@
 #   wget -qO- https://node.dcr.pw | bash           # or skip curl entirely
 # sudo is installed by the script itself when it is missing.
 #
-# Optional environment overrides:
+# Optional environment overrides (pass after `sudo env`, or inline as root —
+# putting VAR=value before `curl` sets it only for curl, and sudo resets env:
+#   curl -fsSL https://node.dcr.pw | sudo env DCR_VERSION=v2.1.5 bash):
 #   DCR_VERSION=v2.1.5        Pin a specific release instead of "latest"
 #   DCR_SKIP_REINSTALL=1      Skip the download and check when that version is already present
 #   DCR_SKIP_GPG=1            Skip GPG signature verification (NOT recommended)
@@ -212,6 +214,13 @@ require_root() {
 require_systemd() {
     if ! command -v systemctl >/dev/null 2>&1 || [ ! -d /run/systemd/system ]; then
         die "This installer requires a systemd-based system."
+    fi
+}
+
+check_conflicting_services() {
+    if systemctl is-active --quiet dcroxide.service 2>/dev/null \
+        || systemctl is-enabled --quiet dcroxide.service 2>/dev/null; then
+        die "dcroxide.service is active or enabled on TCP port 9108. Stop and disable it first ('systemctl disable --now dcroxide') before installing dcrd."
     fi
 }
 
@@ -858,6 +867,7 @@ main() {
     TMP_DIR=$(mktemp -d)
     log_message "Using temporary directory: $TMP_DIR"
 
+    check_conflicting_services
     check_disk_space
     install_dependencies
     detect_arch
