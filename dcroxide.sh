@@ -31,6 +31,8 @@
 #   DCROXIDE_EXTERNAL_IP=...      Comma- or space-separated public clearnet IP(s) to advertise
 #   DCROXIDE_BAN_DURATION=1s      Host ban duration in dcroxide.conf (short by default so one
 #                                 malformed Tor frame cannot ban 127.0.0.1 for 24h)
+#   DCROXIDE_MAX_SAME_IP=32       Max concurrent connections per IP in dcroxide.conf (raised from
+#                                 default 5 so inbound Arti onion peers on 127.0.0.1 aren't capped)
 #   DCROXIDE_MEMORY_MAX=...       Optional systemd MemoryMax= cap for dcroxide (e.g. 6G)
 #   DCROXIDE_SKIP_REBUILD=1       Skip rebuilding dcroxide when that commit is already installed
 #   DCROXIDE_FORCE_REBUILD=1      Force a fresh rebuild of both dcroxide and arti
@@ -63,6 +65,7 @@ readonly DEFAULT_DCROXIDE_REF="master"
 readonly DEFAULT_ARTI_VERSION="2.9.0"
 readonly DEFAULT_ARTI_SOCKS_PORT="9150"
 readonly DEFAULT_BAN_DURATION="1s"
+readonly DEFAULT_MAX_SAME_IP="32"
 
 # Pinned SSH commit-signing key fingerprint for jzbz/dcroxide. The public key
 # is embedded below and re-verified against this fingerprint at runtime.
@@ -101,6 +104,7 @@ DCROXIDE_GIT_REF="${DCROXIDE_REF:-$DEFAULT_DCROXIDE_REF}"
 ARTI_VER="${ARTI_VERSION:-$DEFAULT_ARTI_VERSION}"
 SOCKS_PORT="${ARTI_SOCKS_PORT:-$DEFAULT_ARTI_SOCKS_PORT}"
 BAN_DURATION="${DCROXIDE_BAN_DURATION:-$DEFAULT_BAN_DURATION}"
+MAX_SAME_IP="${DCROXIDE_MAX_SAME_IP:-$DEFAULT_MAX_SAME_IP}"
 
 # Populated at runtime.
 TMP_DIR=""
@@ -220,7 +224,7 @@ is_valid_port() {
 
 validate_inputs() {
     local val
-    for val in "$DCROXIDE_REPO_URL" "$DCROXIDE_GIT_REF" "$ARTI_VER" "$SOCKS_PORT" "$BAN_DURATION" "${DCROXIDE_EXTERNAL_IP:-}" "${DCROXIDE_MEMORY_MAX:-}"; do
+    for val in "$DCROXIDE_REPO_URL" "$DCROXIDE_GIT_REF" "$ARTI_VER" "$SOCKS_PORT" "$BAN_DURATION" "$MAX_SAME_IP" "${DCROXIDE_EXTERNAL_IP:-}" "${DCROXIDE_MEMORY_MAX:-}"; do
         if [[ "$val" == *[[:cntrl:]]* ]]; then
             die "Environment overrides must not contain control characters or newlines."
         fi
@@ -245,6 +249,9 @@ validate_inputs() {
 
     [[ "$BAN_DURATION" =~ ^[1-9][0-9]*(s|m|h)$ ]] \
         || die "Invalid DCROXIDE_BAN_DURATION '${BAN_DURATION}' (expected e.g. 1s, 10m, 24h)."
+
+    [[ "$MAX_SAME_IP" =~ ^(0|[1-9][0-9]*)$ ]] && (( 10#$MAX_SAME_IP <= 65535 )) \
+        || die "Invalid DCROXIDE_MAX_SAME_IP '${MAX_SAME_IP}' (expected 0-65535)."
 
     if [ -n "${DCROXIDE_MEMORY_MAX:-}" ]; then
         [[ "$DCROXIDE_MEMORY_MAX" =~ ^[1-9][0-9]*([KMGTP]B?|%)?$ ]] \
@@ -1221,11 +1228,13 @@ onion=127.0.0.1:${SOCKS_PORT}
 torisolation=1
 
 ; All inbound onion peers arrive through Arti from 127.0.0.1, and dcroxide/dcrd
-; key host bans on the bare peer IP. A short ban duration keeps maxpeers,
-; misbehavior scoring, immediate disconnects, and clearnet per-IP rate limiting
-; intact while preventing a single malformed Tor frame from banning 127.0.0.1
-; (and all onion ingress) for 24 hours.
+; key both host bans and per-IP connection limits on the bare peer IP. A short
+; ban duration keeps maxpeers, misbehavior scoring, and immediate disconnects
+; intact while preventing one malformed Tor frame from banning 127.0.0.1 for 24
+; hours, and raising maxsameip (default 5) keeps inbound Tor peers and crawlers
+; from hitting the per-IP cap on 127.0.0.1.
 banduration=${BAN_DURATION}
+maxsameip=${MAX_SAME_IP}
 
 ; Advertise reachable clearnet and Tor v3 onion addresses to peers.
 ; Setting any externalip disables automatic local-interface enumeration, so
@@ -1609,6 +1618,7 @@ print_summary() {
    - Tor v3 P2P (.onion): ${ONION_ADDR}:${P2P_PORT}
    - Arti SOCKS5 proxy:   127.0.0.1:${SOCKS_PORT}
    - Host ban duration:   ${BAN_DURATION} (keeps onion ingress from being locked out via 127.0.0.1; also applies to clearnet)
+   - Max same-IP peers:   ${MAX_SAME_IP} (allows concurrent inbound Arti onion peers on 127.0.0.1; also applies to clearnet)
    - Firewall note:       allow inbound TCP ${P2P_PORT} for clearnet peers (Tor onion needs no inbound port)
    - Check status:        systemctl status dcroxide arti
    - Live monitor:        dcroxide-status.sh
