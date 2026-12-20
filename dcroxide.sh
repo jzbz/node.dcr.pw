@@ -13,12 +13,10 @@
 #   wget -qO- https://node.dcr.pw/dcroxide.sh | bash           # or skip curl entirely
 # sudo is installed by the script itself when it is missing.
 #
-# Note: dcroxide (https://github.com/jzbz/dcroxide) is pre-alpha software.
-# Upstream's README.md and SECURITY.md state: "Do not expose it to the internet
-# and do not use it with funds." This script deliberately exposes P2P on
-# clearnet and Tor for testing and evaluation. Release builds abort on panic
-# (so systemd supervision is required) and use their own on-disk format at
-# /var/lib/dcroxide (cannot reuse a dcrd data dir).
+# Note: dcroxide (https://github.com/jzbz/dcroxide) is beta software (not yet
+# independently audited). Release builds abort on panic (so systemd supervision
+# is required) and use their own on-disk format at /var/lib/dcroxide (cannot
+# reuse a dcrd data dir).
 #
 # Optional environment overrides (pass after `sudo env`, or inline as root —
 # putting VAR=value before `curl` sets it only for curl, and sudo resets env:
@@ -1611,9 +1609,6 @@ print_summary() {
     cat <<SUMMARY
 
 ✅ Installation complete! dcroxide (${DCROXIDE_SHORT_REV}) and Arti (${ARTI_VER}) are running.
-⚠️  Pre-alpha warning: dcroxide's README.md and SECURITY.md advise "Do not expose
-    it to the internet and do not use it with funds." This node is exposed on
-    clearnet and Tor for testing; use dcrd (https://node.dcr.pw) for production.
    - Clearnet P2P:        ${clearnet_line}
    - Tor v3 P2P (.onion): ${ONION_ADDR}:${P2P_PORT}
    - Arti SOCKS5 proxy:   127.0.0.1:${SOCKS_PORT}
