@@ -44,14 +44,17 @@ TARBALL_PATH=""
 # Set to 1 when binaries or the systemd unit actually change, so no-op reruns
 # don't needlessly bounce a healthy node.
 NEEDS_RESTART=0
-# Set to 1 after the first `apt-get update`, so a second install pass in the
-# same run doesn't refresh the package lists again.
+# Set to 1 after the first repo sync, so a second install pass in the same
+# run doesn't refresh the package lists again.
 APT_UPDATED=0
+PACMAN_UPDATED=0
 # Extracted binaries waiting to be installed (filled by stage_binaries).
 STAGED_BINS=()
 # Set to 1 while this run has a previously running node stopped, so a failure
 # in that window can bring the node back up instead of leaving it offline.
 STOPPED_SERVICE=0
+# Populated when container restrictions force omitting systemd sandbox directives.
+SANDBOX_WARNING=""
 
 decred_release_pubkey() {
     # Decred Release signing key, pinned in-script (fingerprint $DCR_RELEASE_FPR).
@@ -176,17 +179,17 @@ on_error() {
 trap 'on_error "$?" "$LINENO" "$BASH_COMMAND"' ERR
 
 cleanup() {
-    local rc=$?
     # Cleanup is best-effort: don't let a failing log write abort service
     # recovery or secret/temp-file removal.
     set +e
     trap - ERR
 
     rm -f "${BIN_DIR}/.dcrd.new" "${BIN_DIR}/.dcrctl.new" "${BIN_DIR}/.dcrwallet.new" "${BIN_DIR}/.decred.sh.new" 2>/dev/null || true
-    # A failure after the node was stopped must not leave it offline. Each
-    # binary is replaced atomically, so whatever is on disk is startable.
-    if [ "$rc" -ne 0 ] && [ "$STOPPED_SERVICE" -eq 1 ]; then
-        log_message "Setup failed while dcrd was stopped; starting it again..." || true
+    # A failure or signal after the node was stopped must not leave it offline.
+    # start_service clears STOPPED_SERVICE before restarting, so if it is still
+    # 1 here we aborted early (checking $? is unreliable on SIGINT/SIGTERM/SIGHUP).
+    if [ "$STOPPED_SERVICE" -eq 1 ]; then
+        log_message "Setup aborted while dcrd was stopped; starting it again..." || true
         if systemctl start dcrd.service >/dev/null 2>&1; then
             log_message "dcrd service is running again." || true
         else
@@ -247,7 +250,8 @@ check_disk_space() {
     # existing node needs room to keep growing, not room for a second copy.
     chain_gb=0
     if [ -d "$DCR_HOME" ]; then
-        chain_gb=$(du -sxk "$DCR_HOME" 2>/dev/null | awk '{print int($1/1024/1024)}') || true
+        # Trailing slash dereferences a symlinked $DCR_HOME while -x keeps du on one filesystem.
+        chain_gb=$(du -sxk "${DCR_HOME}/" 2>/dev/null | awk '{print int($1/1024/1024)}') || true
         [ -n "${chain_gb:-}" ] || chain_gb=0
     fi
 
@@ -299,7 +303,7 @@ install_pkgs() {
     case "$mgr" in
         apt-get)
             if [ "$APT_UPDATED" -eq 0 ]; then
-                DEBIAN_FRONTEND=noninteractive apt-get update -qq
+                DEBIAN_FRONTEND=noninteractive apt-get update -qq || return 1
                 APT_UPDATED=1
             fi
             DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "$@"
@@ -308,7 +312,14 @@ install_pkgs() {
         yum) yum install -y "$@" ;;
         # `-Sy <pkg>` risks a partial upgrade on Arch (installs against a newer
         # DB without upgrading deps); a full sync+upgrade is the supported path.
-        pacman) pacman -Syu --needed --noconfirm "$@" ;;
+        pacman)
+            if [ "$PACMAN_UPDATED" -eq 0 ]; then
+                pacman -Syu --needed --noconfirm "$@" || return 1
+                PACMAN_UPDATED=1
+            else
+                pacman -S --needed --noconfirm "$@"
+            fi
+            ;;
     esac
 }
 
@@ -395,6 +406,10 @@ gh_curl() {
     local -a opts=(-sSfL --proto '=https' --proto-redir '=https' --retry 3
                    --connect-timeout 15 --speed-limit 1024 --speed-time 60)
     if [ -n "${GITHUB_TOKEN:-}" ] && [[ "$url" == https://api.github.com/* ]]; then
+        if [[ "$GITHUB_TOKEN" == *$'\r'* || "$GITHUB_TOKEN" == *$'\n'* ]]; then
+            echo "ERROR: Invalid GITHUB_TOKEN: must not contain CR or LF characters." >&2
+            return 1
+        fi
         local hdr="${TMP_DIR}/gh_auth_header"
         ( umask 077; printf 'Authorization: Bearer %s\n' "$GITHUB_TOKEN" > "$hdr" )
         opts+=(-H "@${hdr}")
@@ -407,6 +422,9 @@ resolve_version() {
         VERSION="$DCR_VERSION"
         log_message "Using pinned version: $VERSION"
     else
+        if [ -n "${GITHUB_TOKEN:-}" ] && [[ "$GITHUB_TOKEN" == *$'\r'* || "$GITHUB_TOKEN" == *$'\n'* ]]; then
+            die "Invalid GITHUB_TOKEN: must not contain CR or LF characters."
+        fi
         log_message "Fetching the latest Decred version..."
         # `|| die` keeps a curl failure (e.g. a 403 rate limit) from tripping
         # `set -e` before we can print a useful message; `jq -e` catches null.
@@ -441,12 +459,10 @@ download_and_verify() {
     local base="https://github.com/${GH_REPO}/releases/download/${VERSION}"
     local manifest="decred-${VERSION}-manifest.txt"
 
-    log_message "Downloading $tarball..."
-    gh_curl "${base}/${tarball}" -o "${TMP_DIR}/${tarball}" \
-        || die "Failed to download binaries from ${base}/${tarball}"
-
+    # Fetch and verify the manifest before downloading the tarball so missing,
+    # unsigned, or unsupported-architecture releases fail fast without filling TMP_DIR.
     log_message "Downloading manifest..."
-    gh_curl "${base}/${manifest}" -o "${TMP_DIR}/manifest.txt" \
+    gh_curl "${base}/${manifest}" --max-filesize 1048576 -o "${TMP_DIR}/manifest.txt" \
         || die "Failed to download manifest. Refusing to install unverified binaries."
 
     # --- Step 1: GPG signature on the manifest -----------------------------
@@ -456,15 +472,20 @@ download_and_verify() {
         verify_manifest_signature "$base" "$manifest"
     fi
 
-    # --- Step 2: SHA-256 of the tarball against the (now-trusted) manifest --
-    log_message "Verifying checksum..."
     # Exact-match the filename field (sha256sum format: "<hash>  <name>" or
     # "<hash> *<name>") instead of substring-grepping, which could match
     # sibling entries like "<name>.sig" and feed sha256sum the wrong lines.
     local sums
-    sums=$(awk -v f="$tarball" '$NF == f || $NF == ("*" f)' "${TMP_DIR}/manifest.txt")
+    sums=$(tr -d '\r' < "${TMP_DIR}/manifest.txt" | awk -v f="$tarball" 'NF == 2 && ($2 == f || $2 == ("*" f))')
     [ -n "$sums" ] || die "Binary '$tarball' not listed in manifest."
     [ "$(grep -c . <<<"$sums")" -eq 1 ] || die "Ambiguous manifest: multiple entries for '$tarball'."
+
+    # --- Step 2: Download tarball and verify SHA-256 against manifest ------
+    log_message "Downloading $tarball..."
+    gh_curl "${base}/${tarball}" -o "${TMP_DIR}/${tarball}" \
+        || die "Failed to download binaries from ${base}/${tarball}"
+
+    log_message "Verifying checksum..."
     ( cd "$TMP_DIR" && sha256sum -c --status - <<<"$sums" ) \
         || die "Checksum verification failed. Aborting to protect system integrity."
     log_message "Checksum verification passed."
@@ -476,7 +497,7 @@ verify_manifest_signature() {
     local base="$1" manifest="$2"
 
     log_message "Downloading manifest signature..."
-    gh_curl "${base}/${manifest}.asc" -o "${TMP_DIR}/manifest.txt.asc" \
+    gh_curl "${base}/${manifest}.asc" --max-filesize 1048576 -o "${TMP_DIR}/manifest.txt.asc" \
         || die "Could not download manifest signature (.asc). Aborting."
 
     # Throwaway, locked-down keyring inside the temp dir.
@@ -551,11 +572,14 @@ binaries_unchanged() {
 install_binaries() {
     log_message "Installing binaries to ${BIN_DIR}..."
     local path b
+    # Stage every binary next to its destination before moving any into place,
+    # so a copy failure (e.g. ENOSPC) never leaves a mixed-version set.
     for path in "${STAGED_BINS[@]}"; do
         b="${path##*/}"
-        # Copy next to the destination, then rename over it: the rename is
-        # atomic, so a failed copy never leaves a missing or partial binary.
         install -m 0755 "$path" "${BIN_DIR}/.${b}.new"
+    done
+    for path in "${STAGED_BINS[@]}"; do
+        b="${path##*/}"
         mv -f "${BIN_DIR}/.${b}.new" "${BIN_DIR}/${b}"
         log_message "Installed ${b}."
     done
@@ -632,42 +656,69 @@ write_service() {
     local use_ns_sandbox=1
     local use_proc_sandbox=1
     local ctype=""
+    SANDBOX_WARNING=""
+
+    # Single source of truth for both container probing and unit rendering.
+    local -a ns_directives=(
+        ProtectSystem=strict
+        "ReadWritePaths=${DCR_HOME}"
+        ProtectHome=true
+        PrivateTmp=true
+        PrivateDevices=true
+        ProtectClock=true
+        ProtectControlGroups=true
+        ProtectKernelLogs=true
+        ProtectKernelModules=true
+        ProtectKernelTunables=true
+        ProtectHostname=true
+    )
+    local -a proc_directives=(
+        ProtectProc=invisible
+        ProcSubset=pid
+    )
 
     if ctype=$(container_type); then
-        local sver
+        local sver prop
         sver=$(systemd_version)
         local -a ns_props=(
             -p "User=${DCR_USER}"
             -p "Group=${DCR_USER}"
             -p NoNewPrivileges=true
-            -p ProtectSystem=strict
-            -p "ReadWritePaths=${DCR_HOME}"
-            -p ProtectHome=true
-            -p PrivateTmp=true
-            -p PrivateDevices=true
-            -p ProtectControlGroups=true
-            -p ProtectKernelModules=true
-            -p ProtectKernelTunables=true
         )
-        if [ "$sver" -ge 242 ]; then ns_props+=(-p ProtectHostname=true); fi
-        if [ "$sver" -ge 244 ]; then ns_props+=(-p ProtectKernelLogs=true); fi
-        if [ "$sver" -ge 245 ]; then ns_props+=(-p ProtectClock=true); fi
+        # Skip properties that older systemd-run versions reject as unknown;
+        # when sver is 0 (unparseable version), probe all directives before emitting.
+        for prop in "${ns_directives[@]}"; do
+            case "$prop" in
+                ProtectHostname=*)   [ "$sver" -ne 0 ] && [ "$sver" -lt 242 ] && continue ;;
+                ProtectKernelLogs=*) [ "$sver" -ne 0 ] && [ "$sver" -lt 244 ] && continue ;;
+                ProtectClock=*)      [ "$sver" -ne 0 ] && [ "$sver" -lt 245 ] && continue ;;
+            esac
+            ns_props+=(-p "$prop")
+        done
 
-        if [ "$sver" -ge 247 ]; then
-            if systemd_sandbox_works "${ns_props[@]}" -p ProtectProc=invisible -p ProcSubset=pid; then
+        local -a proc_props=()
+        for prop in "${proc_directives[@]}"; do
+            proc_props+=(-p "$prop")
+        done
+
+        if [ "$sver" -eq 0 ] || [ "$sver" -ge 247 ]; then
+            if systemd_sandbox_works "${ns_props[@]}" "${proc_props[@]}"; then
                 : # full hardening works inside this container
             elif systemd_sandbox_works "${ns_props[@]}"; then
                 use_proc_sandbox=0
-                log_message "Container (${ctype}) restricts private /proc mounts; omitting ProtectProc/ProcSubset."
+                SANDBOX_WARNING="Container (${ctype}) restricts private /proc mounts; ProtectProc/ProcSubset hardening was omitted."
+                log_message "$SANDBOX_WARNING"
             else
                 use_ns_sandbox=0
                 use_proc_sandbox=0
-                log_message "Container (${ctype}) restricts mount/namespace sandboxing; omitting mount/UTS/proc directives (enable LXC nesting for full hardening)."
+                SANDBOX_WARNING="Container (${ctype}) restricts mount/namespace sandboxing; mount/UTS/proc directives were omitted (enable LXC nesting and rerun for full hardening)."
+                log_message "$SANDBOX_WARNING"
             fi
         elif ! systemd_sandbox_works "${ns_props[@]}"; then
             use_ns_sandbox=0
             use_proc_sandbox=0
-            log_message "Container (${ctype}) restricts mount/namespace sandboxing; omitting mount/UTS/proc directives (enable LXC nesting for full hardening)."
+            SANDBOX_WARNING="Container (${ctype}) restricts mount/namespace sandboxing; mount/UTS/proc directives were omitted (enable LXC nesting and rerun for full hardening)."
+            log_message "$SANDBOX_WARNING"
         fi
     fi
 
@@ -696,25 +747,10 @@ LimitNOFILE=65536
 NoNewPrivileges=true
 EOF
         if [ "$use_ns_sandbox" -eq 1 ]; then
-            cat <<EOF
-ProtectSystem=strict
-ReadWritePaths=$DCR_HOME
-ProtectHome=true
-PrivateTmp=true
-PrivateDevices=true
-ProtectClock=true
-ProtectControlGroups=true
-ProtectKernelLogs=true
-ProtectKernelModules=true
-ProtectKernelTunables=true
-ProtectHostname=true
-EOF
+            printf '%s\n' "${ns_directives[@]}"
             if [ "$use_proc_sandbox" -eq 1 ]; then
-                cat <<'EOF'
-# /proc hardening (systemd >= 247; older versions log a warning and ignore).
-ProtectProc=invisible
-ProcSubset=pid
-EOF
+                echo "# /proc hardening (systemd >= 247; older versions log a warning and ignore)."
+                printf '%s\n' "${proc_directives[@]}"
             else
                 cat <<'EOF'
 # /proc hardening omitted: container restricts private procfs mounts.
@@ -824,12 +860,17 @@ start_service() {
     # An immediate failure is surfaced by the poll below with journal context.
     systemctl restart dcrd.service || true
 
-    # Poll for up to ~15s rather than guessing with a fixed sleep.
+    # Poll for up to ~15s rather than guessing with a fixed sleep. Under
+    # Type=exec, is-active turns true right after execve(), before dcrd parses
+    # config or locks the datadir; confirm it stays active briefly.
     local _
     for _ in $(seq 1 15); do
         if systemctl is-active --quiet dcrd.service; then
-            log_message "dcrd service started successfully."
-            return 0
+            sleep 2
+            if systemctl is-active --quiet dcrd.service; then
+                log_message "dcrd service started successfully."
+                return 0
+            fi
         fi
         systemctl is-failed --quiet dcrd.service && break
         sleep 1
@@ -851,6 +892,9 @@ print_summary() {
    - Installed binaries:  dcrd, dcrctl, dcrwallet
 
 SUMMARY
+    if [ -n "$SANDBOX_WARNING" ]; then
+        printf '⚠️  Note: %s\n\n' "$SANDBOX_WARNING"
+    fi
 }
 
 # --- Main ---
@@ -859,6 +903,10 @@ main() {
     require_systemd
 
     umask 022
+    if [ -L "$LOG_FILE" ]; then
+        echo "ERROR: Refusing to follow symlink at ${LOG_FILE}." >&2
+        exit 1
+    fi
     touch "$LOG_FILE"
     chmod 644 "$LOG_FILE"
     log_message "Starting Decred node setup..."

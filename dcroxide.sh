@@ -107,6 +107,7 @@ MAX_SAME_IP="${DCROXIDE_MAX_SAME_IP:-$DEFAULT_MAX_SAME_IP}"
 # Populated at runtime.
 TMP_DIR=""
 APT_UPDATED=0
+PACMAN_UPDATED=0
 RUST_TARGET=""
 RUSTUP_SHA256=""
 CARGO_JOBS=""
@@ -129,6 +130,7 @@ STOPPED_ARTI=0
 SANDBOX_PROBED=0
 USE_NS_SANDBOX=1
 USE_PROC_SANDBOX=1
+SANDBOX_WARNING=""
 
 dcroxide_allowed_signers() {
     # Pinned SSH signing key for jzbz/dcroxide (fingerprint $DCROXIDE_SIGNER_FPR).
@@ -157,7 +159,6 @@ on_error() {
 trap 'on_error "$?" "$LINENO" "$BASH_COMMAND"' ERR
 
 cleanup() {
-    local rc=$?
     # Cleanup is best-effort: don't let a failing log write abort service
     # recovery or temp-file removal.
     set +e
@@ -176,18 +177,19 @@ cleanup() {
         "${BUILD_CACHE}/rustup-init" \
         2>/dev/null || true
 
-    # A failure after a service was stopped must not leave it offline. Each
-    # binary is replaced atomically, so whatever is on disk is startable.
-    if [ "$rc" -ne 0 ] && [ "$STOPPED_ARTI" -eq 1 ]; then
-        log_message "Setup failed while arti was stopped; starting it again..." || true
+    # A failure or signal after a service was stopped must not leave it offline.
+    # start_or_restart_unit clears STOPPED_* before restarting, so if it is still
+    # 1 here we aborted early (checking $? is unreliable on SIGINT/SIGTERM/SIGHUP).
+    if [ "$STOPPED_ARTI" -eq 1 ]; then
+        log_message "Setup aborted while arti was stopped; starting it again..." || true
         if systemctl start arti.service >/dev/null 2>&1; then
             log_message "arti service is running again." || true
         else
             log_message "Warning: could not restart arti. Inspect with: journalctl -u arti -e" || true
         fi
     fi
-    if [ "$rc" -ne 0 ] && [ "$STOPPED_DCROXIDE" -eq 1 ]; then
-        log_message "Setup failed while dcroxide was stopped; starting it again..." || true
+    if [ "$STOPPED_DCROXIDE" -eq 1 ]; then
+        log_message "Setup aborted while dcroxide was stopped; starting it again..." || true
         if systemctl start dcroxide.service >/dev/null 2>&1; then
             log_message "dcroxide service is running again." || true
         else
@@ -288,7 +290,8 @@ check_disk_space() {
 
     chain_gb=0
     if [ -d "$DCROXIDE_HOME" ]; then
-        chain_gb=$(du -sxk "$DCROXIDE_HOME" 2>/dev/null | awk '{print int($1/1024/1024)}') || true
+        # Trailing slash dereferences a symlinked $DCROXIDE_HOME while -x keeps du on one filesystem.
+        chain_gb=$(du -sxk "${DCROXIDE_HOME}/" 2>/dev/null | awk '{print int($1/1024/1024)}') || true
         [ -n "${chain_gb:-}" ] || chain_gb=0
     fi
 
@@ -383,7 +386,7 @@ install_pkgs() {
     case "$mgr" in
         apt-get)
             if [ "$APT_UPDATED" -eq 0 ]; then
-                DEBIAN_FRONTEND=noninteractive apt-get update -qq
+                DEBIAN_FRONTEND=noninteractive apt-get update -qq || return 1
                 APT_UPDATED=1
             fi
             DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "$@"
@@ -391,7 +394,14 @@ install_pkgs() {
         dnf) dnf install -y "$@" ;;
         yum) yum install -y "$@" ;;
         # `-Sy <pkg>` risks a partial upgrade on Arch; a full sync+upgrade is supported.
-        pacman) pacman -Syu --needed --noconfirm "$@" ;;
+        pacman)
+            if [ "$PACMAN_UPDATED" -eq 0 ]; then
+                pacman -Syu --needed --noconfirm "$@" || return 1
+                PACMAN_UPDATED=1
+            else
+                pacman -S --needed --noconfirm "$@"
+            fi
+            ;;
     esac
 }
 
@@ -872,9 +882,14 @@ install_dcroxide_binaries() {
     fi
 
     local path b
+    # Stage every binary next to its destination before moving any into place,
+    # so a copy failure (e.g. ENOSPC) never leaves a mixed-version set.
     for path in "${STAGED_DCROXIDE_BINS[@]}"; do
         b="${path##*/}"
         install -m 0755 -o root -g root "$path" "${BIN_DIR}/.${b}.new"
+    done
+    for path in "${STAGED_DCROXIDE_BINS[@]}"; do
+        b="${path##*/}"
         mv -f "${BIN_DIR}/.${b}.new" "${BIN_DIR}/${b}"
         log_message "Installed ${BIN_DIR}/${b}."
     done
@@ -1286,46 +1301,77 @@ systemd_sandbox_works() {
     systemd-run "${opts[@]}" "$@" -- "$true_bin" >/dev/null 2>&1
 }
 
+# Single source of truth for mount/device/kernel/UTS and /proc sandbox
+# directives shared by probe_systemd_sandbox() and render_sandbox_directives().
+sandbox_ns_directives() {
+    local rw_paths="$1"
+    printf '%s\n' \
+        ProtectSystem=strict \
+        "ReadWritePaths=${rw_paths}" \
+        ProtectHome=true \
+        PrivateTmp=true \
+        PrivateDevices=true \
+        ProtectClock=true \
+        ProtectControlGroups=true \
+        ProtectKernelLogs=true \
+        ProtectKernelModules=true \
+        ProtectKernelTunables=true \
+        ProtectHostname=true
+}
+
+readonly -a SANDBOX_PROC_DIRECTIVES=(
+    ProtectProc=invisible
+    ProcSubset=pid
+)
+
 probe_systemd_sandbox() {
     [ "$SANDBOX_PROBED" -eq 0 ] || return 0
     SANDBOX_PROBED=1
+    SANDBOX_WARNING=""
 
     local ctype=""
     if ctype=$(container_type); then
-        local sver
+        local sver prop
         sver=$(systemd_version)
         local -a ns_props=(
             -p "User=${DCROXIDE_USER}"
             -p "Group=${DCROXIDE_USER}"
             -p NoNewPrivileges=true
-            -p ProtectSystem=strict
-            -p "ReadWritePaths=${DCROXIDE_HOME}"
-            -p ProtectHome=true
-            -p PrivateTmp=true
-            -p PrivateDevices=true
-            -p ProtectControlGroups=true
-            -p ProtectKernelModules=true
-            -p ProtectKernelTunables=true
         )
-        if [ "$sver" -ge 242 ]; then ns_props+=(-p ProtectHostname=true); fi
-        if [ "$sver" -ge 244 ]; then ns_props+=(-p ProtectKernelLogs=true); fi
-        if [ "$sver" -ge 245 ]; then ns_props+=(-p ProtectClock=true); fi
+        # Skip properties that older systemd-run versions reject as unknown;
+        # when sver is 0 (unparseable version), probe all directives before emitting.
+        while IFS= read -r prop; do
+            case "$prop" in
+                ProtectHostname=*)   [ "$sver" -ne 0 ] && [ "$sver" -lt 242 ] && continue ;;
+                ProtectKernelLogs=*) [ "$sver" -ne 0 ] && [ "$sver" -lt 244 ] && continue ;;
+                ProtectClock=*)      [ "$sver" -ne 0 ] && [ "$sver" -lt 245 ] && continue ;;
+            esac
+            ns_props+=(-p "$prop")
+        done < <(sandbox_ns_directives "$DCROXIDE_HOME")
 
-        if [ "$sver" -ge 247 ]; then
-            if systemd_sandbox_works "${ns_props[@]}" -p ProtectProc=invisible -p ProcSubset=pid; then
+        local -a proc_props=()
+        for prop in "${SANDBOX_PROC_DIRECTIVES[@]}"; do
+            proc_props+=(-p "$prop")
+        done
+
+        if [ "$sver" -eq 0 ] || [ "$sver" -ge 247 ]; then
+            if systemd_sandbox_works "${ns_props[@]}" "${proc_props[@]}"; then
                 : # full hardening works inside this container
             elif systemd_sandbox_works "${ns_props[@]}"; then
                 USE_PROC_SANDBOX=0
-                log_message "Container (${ctype}) restricts private /proc mounts; omitting ProtectProc/ProcSubset."
+                SANDBOX_WARNING="Container (${ctype}) restricts private /proc mounts; ProtectProc/ProcSubset hardening was omitted."
+                log_message "$SANDBOX_WARNING"
             else
                 USE_NS_SANDBOX=0
                 USE_PROC_SANDBOX=0
-                log_message "Container (${ctype}) restricts mount/namespace sandboxing; omitting mount/UTS/proc directives (enable LXC nesting for full hardening)."
+                SANDBOX_WARNING="Container (${ctype}) restricts mount/namespace sandboxing; mount/UTS/proc directives were omitted (enable LXC nesting and rerun for full hardening)."
+                log_message "$SANDBOX_WARNING"
             fi
         elif ! systemd_sandbox_works "${ns_props[@]}"; then
             USE_NS_SANDBOX=0
             USE_PROC_SANDBOX=0
-            log_message "Container (${ctype}) restricts mount/namespace sandboxing; omitting mount/UTS/proc directives (enable LXC nesting for full hardening)."
+            SANDBOX_WARNING="Container (${ctype}) restricts mount/namespace sandboxing; mount/UTS/proc directives were omitted (enable LXC nesting and rerun for full hardening)."
+            log_message "$SANDBOX_WARNING"
         fi
     fi
 }
@@ -1337,26 +1383,11 @@ render_sandbox_directives() {
 NoNewPrivileges=true
 EOF
     if [ "$USE_NS_SANDBOX" -eq 1 ]; then
-        cat <<EOF
-ProtectSystem=strict
-ReadWritePaths=${rw_paths}
-ProtectHome=true
-PrivateTmp=true
-PrivateDevices=true
-ProtectClock=true
-ProtectControlGroups=true
-ProtectKernelLogs=true
-ProtectKernelModules=true
-ProtectKernelTunables=true
-ProtectHostname=true
-EOF
+        sandbox_ns_directives "$rw_paths"
         if [ "$USE_PROC_SANDBOX" -eq 1 ]; then
             if [ "$strict_proc_and_resources" -eq 1 ]; then
-                cat <<'EOF'
-# /proc hardening (systemd >= 247; older versions log a warning and ignore).
-ProtectProc=invisible
-ProcSubset=pid
-EOF
+                echo "# /proc hardening (systemd >= 247; older versions log a warning and ignore)."
+                printf '%s\n' "${SANDBOX_PROC_DIRECTIVES[@]}"
             else
                 cat <<'EOF'
 # /proc hardening (systemd >= 247; older versions log a warning and ignore).
@@ -1576,11 +1607,16 @@ start_or_restart_unit() {
     systemctl reset-failed "$unit" >/dev/null 2>&1 || true
     systemctl restart "$unit" || true
 
+    # Under Type=exec, is-active turns true right after execve(), before the
+    # daemon finishes startup checks; confirm it stays active briefly.
     local _
     for _ in $(seq 1 15); do
         if systemctl is-active --quiet "$unit"; then
-            log_message "${unit} started successfully."
-            return 0
+            sleep 2
+            if systemctl is-active --quiet "$unit"; then
+                log_message "${unit} started successfully."
+                return 0
+            fi
         fi
         systemctl is-failed --quiet "$unit" && break
         sleep 1
@@ -1624,6 +1660,9 @@ print_summary() {
    - Installed binaries:  dcroxide, addblock, promptsecret, gencerts, arti
 
 SUMMARY
+    if [ -n "$SANDBOX_WARNING" ]; then
+        printf '⚠️  Note: %s\n\n' "$SANDBOX_WARNING"
+    fi
 }
 
 # --- Main ---
@@ -1632,6 +1671,10 @@ main() {
     require_systemd
 
     umask 022
+    if [ -L "$LOG_FILE" ]; then
+        echo "ERROR: Refusing to follow symlink at ${LOG_FILE}." >&2
+        exit 1
+    fi
     touch "$LOG_FILE"
     chmod 644 "$LOG_FILE"
     log_message "Starting dcroxide + Arti node setup..."
