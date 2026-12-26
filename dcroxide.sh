@@ -34,11 +34,12 @@
 #   DCROXIDE_MEMORY_MAX=...       Optional systemd MemoryMax= cap for dcroxide (e.g. 6G)
 #   DCROXIDE_SKIP_REBUILD=1       Skip rebuilding dcroxide when that commit is already installed
 #   DCROXIDE_FORCE_REBUILD=1      Force a fresh rebuild of both dcroxide and arti
+#   DCROXIDE_ALLOW_DOWNGRADE=1    Allow rolling back when tracking the default master branch
 #   DCROXIDE_SKIP_SPACE_CHECK=1   Skip the free-disk-space preflight check
 
 set -Eeuo pipefail
 
-export LC_COLLATE=C LC_MESSAGES=C
+export LC_ALL=C
 
 # --- Configuration ---
 readonly DCROXIDE_USER="dcroxide"
@@ -72,6 +73,8 @@ readonly DCROXIDE_SIGNER_FPR="SHA256:8wZ4zcZPqtTamgB5/KKoDlcs3oW0kbo6NshvUpRuvcU
 # Unprivileged build account and persistent build cache for incremental upgrades.
 readonly BUILD_USER="dcroxide-build"
 readonly RUST_HOME="/opt/rust"
+readonly RUSTUP_HOME="${RUST_HOME}/rustup"
+readonly CARGO_HOME="${RUST_HOME}/cargo"
 readonly RUSTUP_VERSION="1.29.3"
 readonly RUSTUP_SHA256_AMD64="b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55"
 readonly RUSTUP_SHA256_ARM64="9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282"
@@ -95,6 +98,7 @@ readonly ARTI_FEATURES="tokio,rustls-ring,static-sqlite,dns-proxy,harden,compres
 readonly MIN_DISK_GB=32
 readonly MIN_FREE_GB=6
 readonly MIN_BUILD_FREE_GB=5
+readonly MIN_RUST_FREE_GB=2
 
 # Runtime configuration (resolved from environment overrides).
 DCROXIDE_REPO_URL="${DCROXIDE_REPO:-$DEFAULT_DCROXIDE_REPO}"
@@ -106,12 +110,15 @@ MAX_SAME_IP="${DCROXIDE_MAX_SAME_IP:-$DEFAULT_MAX_SAME_IP}"
 
 # Populated at runtime.
 TMP_DIR=""
+STAGE_DIR=""
 APT_UPDATED=0
 PACMAN_UPDATED=0
+TOOLCHAIN_READY=0
 RUST_TARGET=""
 RUSTUP_SHA256=""
 CARGO_JOBS=""
 DCROXIDE_COMMIT=""
+DCROXIDE_COMMIT_TS=""
 DCROXIDE_SHORT_REV=""
 ONION_ADDR=""
 CLEARNET_EXTERNAL_IPS=()
@@ -141,8 +148,24 @@ SIGNERS_EOF
 }
 
 # --- Logging & Error Handling ---
+append_log() {
+    dd of="$LOG_FILE" oflag=append,nofollow conv=notrunc status=none
+}
+
 log_message() {
-    echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" | tee -a "$LOG_FILE"
+    local line
+    line="$(date '+%Y-%m-%d %H:%M:%S') - $1"
+    printf '%s\n' "$line"
+    printf '%s\n' "$line" | append_log
+}
+
+redact_url() {
+    local url="$1"
+    if [[ "$url" =~ ^([A-Za-z][A-Za-z0-9+.-]*://)[^/@]+@(.*)$ ]]; then
+        printf '%s***@%s' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+    else
+        printf '%s' "$url"
+    fi
 }
 
 die() {
@@ -173,9 +196,16 @@ cleanup() {
         "${BIN_DIR}/.dcroxide-status.sh.new" \
         "${ARTI_CONF_DIR}/.arti.toml.new" \
         "${DCROXIDE_HOME}/.dcroxide.conf.new" \
+        "/etc/systemd/system/.arti.service.new" \
+        "/etc/systemd/system/.dcroxide.service.new" \
         "$ALLOWED_SIGNERS_FILE" \
+        "${STAMP_FILE}.new" \
         "${BUILD_CACHE}/rustup-init" \
         2>/dev/null || true
+
+    if [ -n "${STAGE_DIR:-}" ] && [ -d "$STAGE_DIR" ]; then
+        rm -rf "$STAGE_DIR" 2>/dev/null || true
+    fi
 
     # A failure or signal after a service was stopped must not leave it offline.
     # start_or_restart_unit clears STOPPED_* before restarting, so if it is still
@@ -231,7 +261,7 @@ validate_inputs() {
     done
 
     [[ "$DCROXIDE_REPO_URL" =~ ^https://[^[:space:]]+$ ]] \
-        || die "Invalid DCROXIDE_REPO '${DCROXIDE_REPO_URL}' (expected an https:// URL)."
+        || die "Invalid DCROXIDE_REPO '$(redact_url "$DCROXIDE_REPO_URL")' (expected an https:// URL)."
 
     [[ "$DCROXIDE_GIT_REF" =~ ^[A-Za-z0-9._/-]+$ ]] && [[ "$DCROXIDE_GIT_REF" != -* ]] && [[ "$DCROXIDE_GIT_REF" != *".."* ]] \
         || die "Invalid DCROXIDE_REF '${DCROXIDE_GIT_REF}'."
@@ -250,8 +280,9 @@ validate_inputs() {
     [[ "$BAN_DURATION" =~ ^[1-9][0-9]*(s|m|h)$ ]] \
         || die "Invalid DCROXIDE_BAN_DURATION '${BAN_DURATION}' (expected e.g. 1s, 10m, 24h)."
 
-    [[ "$MAX_SAME_IP" =~ ^(0|[1-9][0-9]*)$ ]] && (( 10#$MAX_SAME_IP <= 65535 )) \
-        || die "Invalid DCROXIDE_MAX_SAME_IP '${MAX_SAME_IP}' (expected 0-65535)."
+    if ! [[ "$MAX_SAME_IP" =~ ^(0|[1-9][0-9]{0,4})$ ]] || (( 10#$MAX_SAME_IP > 65535 )); then
+        die "Invalid DCROXIDE_MAX_SAME_IP '${MAX_SAME_IP}' (expected 0-65535)."
+    fi
 
     if [ -n "${DCROXIDE_MEMORY_MAX:-}" ]; then
         [[ "$DCROXIDE_MEMORY_MAX" =~ ^[1-9][0-9]*([KMGTP]B?|%)?$ ]] \
@@ -325,6 +356,21 @@ check_disk_space() {
         build_avail_gb=$(df -Pk "$build_target" 2>/dev/null | awk 'NR==2 {print int($4/1024/1024)}') || true
         if [ -n "${build_avail_gb:-}" ] && [ "$build_avail_gb" -lt "$MIN_BUILD_FREE_GB" ]; then
             die "Only ${build_avail_gb} GB free on ${build_target} (build cache mount); at least ${MIN_BUILD_FREE_GB} GB is recommended for building from source. Free up space, or set DCROXIDE_SKIP_SPACE_CHECK=1."
+        fi
+    fi
+
+    # If the Rust toolchain lives on a separate mount, verify room for toolchains and Cargo cache.
+    local rust_target rust_mount rust_avail_gb
+    if [ -d "$RUST_HOME" ]; then
+        rust_target="$RUST_HOME"
+    else
+        rust_target=$(dirname "$RUST_HOME")
+    fi
+    rust_mount=$(df -Pk "$rust_target" 2>/dev/null | awk 'NR==2 {print $6}') || true
+    if [ -n "${rust_mount:-}" ] && [ "$rust_mount" != "${data_mount:-}" ] && [ "$rust_mount" != "${build_mount:-}" ]; then
+        rust_avail_gb=$(df -Pk "$rust_target" 2>/dev/null | awk 'NR==2 {print int($4/1024/1024)}') || true
+        if [ -n "${rust_avail_gb:-}" ] && [ "$rust_avail_gb" -lt "$MIN_RUST_FREE_GB" ]; then
+            die "Only ${rust_avail_gb} GB free on ${rust_target} (Rust toolchain mount); at least ${MIN_RUST_FREE_GB} GB is recommended. Free up space, or set DCROXIDE_SKIP_SPACE_CHECK=1."
         fi
     fi
 }
@@ -415,15 +461,19 @@ group_exists() {
 
 install_dependencies() {
     log_message "Checking required dependencies..."
-    local required=(curl git jq tar cc pkg-config ip ssh-keygen sha256sum find install)
+    local required=(curl git cc pkg-config ip ssh-keygen sha256sum find install)
+    if [ "$ARTI_VER" = "latest" ]; then
+        required+=(jq)
+    fi
     local missing_pkgs=()
-    local mgr="" cmd pkgs pkg
+    local mgr="" cmd pkgs pkg need_ca_certs=0
 
     mgr=$(pkg_manager) || true
 
     # Minimal container images sometimes lack root CA certificates.
     if [ ! -d /etc/ssl/certs ] || [ -z "$(ls -A /etc/ssl/certs 2>/dev/null || true)" ]; then
         missing_pkgs+=(ca-certificates)
+        need_ca_certs=1
     fi
 
     for cmd in "${required[@]}"; do
@@ -446,6 +496,9 @@ install_dependencies() {
         for cmd in "${required[@]}"; do
             command -v "$cmd" >/dev/null 2>&1 || die "Failed to install '$cmd'."
         done
+        if [ "$need_ca_certs" -eq 1 ] && { [ ! -d /etc/ssl/certs ] || [ -z "$(ls -A /etc/ssl/certs 2>/dev/null || true)" ]; }; then
+            die "Failed to install 'ca-certificates' (/etc/ssl/certs is still empty)."
+        fi
         log_message "All build dependencies installed successfully."
     fi
 
@@ -509,16 +562,62 @@ sh_quote() {
 run_as_user() {
     local user="$1" home="$2"
     shift 2
+    local -a base_env=(
+        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        "HOME=${home}"
+        "USER=${user}"
+        "LOGNAME=${user}"
+        "LC_ALL=C"
+    )
+    local var
+    for var in http_proxy https_proxy all_proxy no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY SSL_CERT_FILE SSL_CERT_DIR; do
+        if [ -n "${!var:-}" ]; then
+            base_env+=("${var}=${!var}")
+        fi
+    done
+
     if command -v runuser >/dev/null 2>&1; then
-        ( cd "$home" && runuser -u "$user" -- env HOME="$home" "$@" )
+        ( cd "$home" && runuser -u "$user" -- env -i "${base_env[@]}" "$@" )
     else
         local cmd arg
-        cmd="cd $(sh_quote "$home") && HOME=$(sh_quote "$home"); export HOME; exec"
-        for arg in "$@"; do
+        cmd="cd $(sh_quote "$home") && exec env -i"
+        for arg in "${base_env[@]}" "$@"; do
             cmd+=" $(sh_quote "$arg")"
         done
         su -s /bin/sh "$user" -c "$cmd"
     fi
+}
+
+ensure_owned_dir() {
+    local dir="$1" mode="$2" user="$3"
+    local need_chown=0
+    if [ -d "$dir" ]; then
+        local owner
+        owner=$(stat -c '%U:%G' "$dir" 2>/dev/null || true)
+        [ "$owner" = "${user}:${user}" ] || need_chown=1
+    fi
+    install -d -m "$mode" -o "$user" -g "$user" "$dir"
+    if [ "$need_chown" -eq 1 ]; then
+        chown -R "${user}:${user}" "$dir"
+    fi
+}
+
+ensure_stage_dir() {
+    if [ -z "$STAGE_DIR" ]; then
+        STAGE_DIR=$(mktemp -d "${BUILD_CACHE}/.stage.XXXXXX")
+        chmod 0700 "$STAGE_DIR"
+    fi
+}
+
+stage_built_binary() {
+    local src="$1" dest="$2"
+    # Copy bytes as BUILD_USER into root-owned STAGE_DIR so root never
+    # dereferences a symlink inside a build-user-owned directory.
+    run_as_user "$BUILD_USER" "$BUILD_HOME" \
+        sh -c '[ -f "$1" ] && [ ! -L "$1" ] && [ -x "$1" ] && exec cat -- "$1"' sh "$src" \
+        > "$dest" \
+        || die "Expected built binary '${dest##*/}' missing or invalid at ${src}."
+    chmod 0755 "$dest"
 }
 
 # --- Rust Toolchain & Source Builds ---
@@ -534,23 +633,20 @@ setup_build_user() {
         log_message "User '${BUILD_USER}' already exists."
     fi
 
-    # Top-level BUILD_CACHE is root-owned (holds STAMP_FILE and transient
-    # ALLOWED_SIGNERS_FILE); BUILD_HOME and RUST_HOME are owned by BUILD_USER
-    # so git, rustup, and cargo (build.rs/proc-macros) never run as root.
+    # Top-level BUILD_CACHE is root-owned (holds STAMP_FILE, STAGE_DIR, and
+    # transient ALLOWED_SIGNERS_FILE); BUILD_HOME and RUST_HOME are owned by
+    # BUILD_USER so git, rustup, and cargo (build.rs/proc-macros) never run as root.
     install -d -m 0755 -o root -g root "$BUILD_CACHE"
-    install -d -m 0700 -o "$BUILD_USER" -g "$BUILD_USER" "$BUILD_HOME"
-    install -d -m 0755 -o "$BUILD_USER" -g "$BUILD_USER" "$RUST_HOME"
-    chown -R "${BUILD_USER}:${BUILD_USER}" "$BUILD_HOME" "$RUST_HOME"
+    ensure_owned_dir "$BUILD_HOME" 0700 "$BUILD_USER"
+    ensure_owned_dir "$RUST_HOME" 0755 "$BUILD_USER"
 }
 
 ensure_rust_toolchain() {
-    RUSTUP_HOME="${RUST_HOME}/rustup"
-    CARGO_HOME="${RUST_HOME}/cargo"
-
     if [ ! -x "${CARGO_HOME}/bin/rustup" ] || [ ! -x "${CARGO_HOME}/bin/cargo" ]; then
         log_message "Installing Rust toolchain (${RUST_TARGET}) under ${RUST_HOME} via SHA-256 verified rustup-init..."
         local installer="${TMP_DIR}/rustup-init"
         https_curl "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/${RUST_TARGET}/rustup-init" \
+            --max-filesize 67108864 \
             -o "$installer" \
             || die "Failed to download rustup-init ${RUSTUP_VERSION}."
 
@@ -596,6 +692,9 @@ configure_cargo_jobs() {
         if [ "$mem_kb" -lt 2621440 ]; then
             CARGO_JOBS=1
             log_message "Under 2.5 GiB RAM detected: limiting Cargo to 1 build job to avoid OOM."
+        elif [ "$mem_kb" -lt 4718592 ]; then
+            CARGO_JOBS=2
+            log_message "Under 4.5 GiB RAM detected: limiting Cargo to 2 build jobs to avoid OOM."
         elif [ "$mem_kb" -lt 8388608 ] && systemctl is-active --quiet dcroxide.service 2>/dev/null; then
             CARGO_JOBS=2
             log_message "Limiting Cargo to 2 build jobs while dcroxide.service is active."
@@ -603,11 +702,23 @@ configure_cargo_jobs() {
     fi
 }
 
+prepare_build_env() {
+    [ "$TOOLCHAIN_READY" -eq 0 ] || return 0
+    ensure_rust_toolchain
+    configure_cargo_jobs
+    TOOLCHAIN_READY=1
+}
+
 verify_dcroxide_commit() {
+    local commit="$1"
     if [ "${DCROXIDE_SKIP_VERIFY:-0}" = "1" ]; then
         log_message "WARNING: DCROXIDE_SKIP_VERIFY=1 set; skipping dcroxide commit signature verification."
         return 0
     fi
+
+    local ssh_keygen_bin
+    ssh_keygen_bin=$(type -P ssh-keygen) \
+        || die "Could not resolve absolute path for ssh-keygen."
 
     local staged_signers="${TMP_DIR}/allowed_signers"
     dcroxide_allowed_signers > "$staged_signers"
@@ -615,21 +726,26 @@ verify_dcroxide_commit() {
 
     # Defense in depth: confirm the embedded SSH key matches the pinned fingerprint.
     local got_fpr
-    got_fpr=$(ssh-keygen -lf "$ALLOWED_SIGNERS_FILE" 2>/dev/null | awk 'NR==1 {print $2}') || true
+    got_fpr=$("$ssh_keygen_bin" -lf "$ALLOWED_SIGNERS_FILE" 2>/dev/null | awk 'NR==1 {print $2}') || true
     [ "$got_fpr" = "$DCROXIDE_SIGNER_FPR" ] \
         || die "Embedded dcroxide signing key fingerprint mismatch (got ${got_fpr:-none})."
 
-    log_message "Verifying SSH commit signature on ${DCROXIDE_GIT_REF}..."
+    log_message "Verifying SSH commit signature on ${DCROXIDE_GIT_REF} (${commit:0:8})..."
     local verify_rc=0 sig_info=""
     run_as_user "$BUILD_USER" "$BUILD_HOME" \
-        git -C "$SRC_DIR" -c core.fsmonitor=false -c gpg.format=ssh \
+        env GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+        git -C "$SRC_DIR" -c core.fsmonitor=false -c core.hooksPath=/dev/null \
+        -c gpg.format=ssh -c "gpg.ssh.program=${ssh_keygen_bin}" \
         -c "gpg.ssh.allowedSignersFile=${ALLOWED_SIGNERS_FILE}" \
-        verify-commit FETCH_HEAD >/dev/null 2>&1 || verify_rc=$?
+        verify-commit "$commit" >/dev/null 2>&1 || verify_rc=$?
 
     sig_info=$(run_as_user "$BUILD_USER" "$BUILD_HOME" \
-        git -C "$SRC_DIR" -c core.fsmonitor=false -c gpg.format=ssh \
+        env GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+        git -C "$SRC_DIR" -c core.fsmonitor=false -c core.hooksPath=/dev/null \
+        -c gpg.format=ssh -c "gpg.ssh.program=${ssh_keygen_bin}" \
         -c "gpg.ssh.allowedSignersFile=${ALLOWED_SIGNERS_FILE}" \
-        log -1 --format='%G? %GF' FETCH_HEAD 2>/dev/null || true)
+        -c log.showSignature=false \
+        log -1 --format='%G? %GF' "$commit" 2>/dev/null || true)
 
     rm -f "$ALLOWED_SIGNERS_FILE"
 
@@ -641,38 +757,73 @@ verify_dcroxide_commit() {
 }
 
 sync_dcroxide_source() {
-    log_message "Fetching dcroxide source (${DCROXIDE_REPO_URL} @ ${DCROXIDE_GIT_REF})..."
+    local safe_url
+    safe_url=$(redact_url "$DCROXIDE_REPO_URL")
+    log_message "Fetching dcroxide source (${safe_url} @ ${DCROXIDE_GIT_REF})..."
 
     if [ -d "${SRC_DIR}/.git" ]; then
         run_as_user "$BUILD_USER" "$BUILD_HOME" \
-            git -C "$SRC_DIR" -c core.fsmonitor=false remote set-url origin "$DCROXIDE_REPO_URL"
+            git -C "$SRC_DIR" -c core.fsmonitor=false -c core.hooksPath=/dev/null remote set-url origin "$DCROXIDE_REPO_URL"
     else
         rm -rf "$SRC_DIR"
         install -d -m 0700 -o "$BUILD_USER" -g "$BUILD_USER" "$SRC_DIR"
         run_as_user "$BUILD_USER" "$BUILD_HOME" \
-            git -C "$SRC_DIR" -c core.fsmonitor=false init -q
+            git -C "$SRC_DIR" -c core.fsmonitor=false -c core.hooksPath=/dev/null init -q
         run_as_user "$BUILD_USER" "$BUILD_HOME" \
-            git -C "$SRC_DIR" -c core.fsmonitor=false remote add origin "$DCROXIDE_REPO_URL"
+            git -C "$SRC_DIR" -c core.fsmonitor=false -c core.hooksPath=/dev/null remote add origin "$DCROXIDE_REPO_URL"
     fi
 
     run_as_user "$BUILD_USER" "$BUILD_HOME" \
-        git -C "$SRC_DIR" -c core.fsmonitor=false fetch --depth 1 origin "$DCROXIDE_GIT_REF" \
-        || die "Failed to fetch '${DCROXIDE_GIT_REF}' from ${DCROXIDE_REPO_URL}."
+        git -C "$SRC_DIR" -c core.fsmonitor=false -c core.hooksPath=/dev/null fetch --depth 1 origin "$DCROXIDE_GIT_REF" \
+        || die "Failed to fetch '${DCROXIDE_GIT_REF}' from ${safe_url}."
 
-    verify_dcroxide_commit
+    local fetch_sha fetch_ts
+    fetch_sha=$(run_as_user "$BUILD_USER" "$BUILD_HOME" \
+        env GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+        git -C "$SRC_DIR" -c core.fsmonitor=false -c core.hooksPath=/dev/null \
+        rev-parse --verify 'FETCH_HEAD^{commit}' 2>/dev/null) \
+        || die "Could not resolve fetched ref '${DCROXIDE_GIT_REF}' to a commit."
+    [[ "$fetch_sha" =~ ^[0-9a-f]{40}$ ]] \
+        || die "Unexpected commit SHA '${fetch_sha}' for '${DCROXIDE_GIT_REF}'."
+
+    verify_dcroxide_commit "$fetch_sha"
+
+    fetch_ts=$(run_as_user "$BUILD_USER" "$BUILD_HOME" \
+        env GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+        git -C "$SRC_DIR" -c core.fsmonitor=false -c core.hooksPath=/dev/null \
+        log -1 --format='%ct' "$fetch_sha" 2>/dev/null || true)
+    [[ "$fetch_ts" =~ ^[0-9]+$ ]] || fetch_ts=0
+
+    # Refuse silent rollbacks when tracking the moving default branch; explicit
+    # DCROXIDE_REF pins or DCROXIDE_ALLOW_DOWNGRADE=1 still allow downgrading.
+    if [ -z "${DCROXIDE_REF:-}" ] && [ "${DCROXIDE_ALLOW_DOWNGRADE:-0}" != "1" ] && [ -f "$STAMP_FILE" ]; then
+        local prev_ts=""
+        prev_ts=$(awk 'NR==1 && $2 ~ /^ts=[0-9]+$/ { sub(/^ts=/, "", $2); print $2 }' "$STAMP_FILE" 2>/dev/null || true)
+        if [[ "$prev_ts" =~ ^[0-9]+$ ]] && [ "$fetch_ts" -gt 0 ] && [ "$fetch_ts" -lt "$prev_ts" ]; then
+            die "Refusing to downgrade dcroxide from commit timestamp ${prev_ts} to older commit ${fetch_sha:0:8} (${fetch_ts}). Pin DCROXIDE_REF=<commit> or set DCROXIDE_ALLOW_DOWNGRADE=1 to override."
+        fi
+    fi
 
     run_as_user "$BUILD_USER" "$BUILD_HOME" \
-        git -C "$SRC_DIR" -c core.fsmonitor=false checkout -q --detach FETCH_HEAD
+        git -C "$SRC_DIR" -c core.fsmonitor=false -c core.hooksPath=/dev/null checkout -q --detach "$fetch_sha"
     run_as_user "$BUILD_USER" "$BUILD_HOME" \
-        git -C "$SRC_DIR" -c core.fsmonitor=false reset -q --hard FETCH_HEAD
+        git -C "$SRC_DIR" -c core.fsmonitor=false -c core.hooksPath=/dev/null reset -q --hard "$fetch_sha"
     run_as_user "$BUILD_USER" "$BUILD_HOME" \
-        git -C "$SRC_DIR" -c core.fsmonitor=false clean -fdx -q
+        git -C "$SRC_DIR" -c core.fsmonitor=false -c core.hooksPath=/dev/null clean -fdx -q
 
-    DCROXIDE_COMMIT=$(run_as_user "$BUILD_USER" "$BUILD_HOME" \
-        git -C "$SRC_DIR" -c core.fsmonitor=false rev-parse HEAD)
-    DCROXIDE_SHORT_REV=$(run_as_user "$BUILD_USER" "$BUILD_HOME" \
-        git -C "$SRC_DIR" -c core.fsmonitor=false rev-parse --short=8 HEAD)
+    DCROXIDE_COMMIT="$fetch_sha"
+    DCROXIDE_COMMIT_TS="$fetch_ts"
+    DCROXIDE_SHORT_REV="${fetch_sha:0:8}"
     log_message "dcroxide source checked out at commit ${DCROXIDE_SHORT_REV} (${DCROXIDE_COMMIT})."
+}
+
+compute_dcroxide_stamp() {
+    local b h
+    printf 'commit=%s ts=%s\n' "$DCROXIDE_COMMIT" "$DCROXIDE_COMMIT_TS"
+    for b in dcroxide addblock promptsecret gencerts; do
+        h=$(sha256sum "${BIN_DIR}/${b}" | awk '{print $1}')
+        printf '%s  %s\n' "$h" "$b"
+    done
 }
 
 dcroxide_stamp_matches() {
@@ -682,19 +833,20 @@ dcroxide_stamp_matches() {
     done
     [ -f "$STAMP_FILE" ] || return 1
 
-    local cur_hash expected
-    cur_hash=$(sha256sum "${BIN_DIR}/dcroxide" | awk '{print $1}')
-    expected="${DCROXIDE_COMMIT}  ${cur_hash}"
+    local expected
+    expected=$(compute_dcroxide_stamp)
     [ "$(cat "$STAMP_FILE" 2>/dev/null || true)" = "$expected" ]
 }
 
 record_dcroxide_stamp() {
-    [ -x "${BIN_DIR}/dcroxide" ] || return 0
-    local cur_hash
-    cur_hash=$(sha256sum "${BIN_DIR}/dcroxide" | awk '{print $1}')
+    local b
+    for b in dcroxide addblock promptsecret gencerts; do
+        [ -x "${BIN_DIR}/${b}" ] || return 0
+    done
     install -d -m 0755 -o root -g root "$BUILD_CACHE"
-    printf '%s  %s\n' "$DCROXIDE_COMMIT" "$cur_hash" > "$STAMP_FILE"
-    chmod 0644 "$STAMP_FILE"
+    compute_dcroxide_stamp > "${STAMP_FILE}.new"
+    chmod 0644 "${STAMP_FILE}.new"
+    mv -f "${STAMP_FILE}.new" "$STAMP_FILE"
 }
 
 build_or_stage_dcroxide() {
@@ -704,6 +856,8 @@ build_or_stage_dcroxide() {
         log_message "dcroxide ${DCROXIDE_SHORT_REV} is already installed and DCROXIDE_SKIP_REBUILD=1; skipping build."
         return 0
     fi
+
+    prepare_build_env
 
     local -a cargo_env=(env -u RUSTUP_TOOLCHAIN "RUSTUP_HOME=${RUSTUP_HOME}" "CARGO_HOME=${CARGO_HOME}" "CARGO_TARGET_DIR=${DCROXIDE_TARGET_DIR}")
     if [ -n "$CARGO_JOBS" ]; then
@@ -722,11 +876,13 @@ build_or_stage_dcroxide() {
         "${cargo_env[@]}" "${CARGO_HOME}/bin/cargo" build --locked --profile dist -p dcroxide-node \
         || die "Failed to build dcroxide from source."
 
-    local b path
+    ensure_stage_dir
+    local b src dest
     for b in dcroxide addblock promptsecret gencerts; do
-        path="${DCROXIDE_TARGET_DIR}/dist/${b}"
-        [ -x "$path" ] || die "Expected built binary '${b}' missing at ${path}."
-        STAGED_DCROXIDE_BINS+=("$path")
+        src="${DCROXIDE_TARGET_DIR}/dist/${b}"
+        dest="${STAGE_DIR}/${b}"
+        stage_built_binary "$src" "$dest"
+        STAGED_DCROXIDE_BINS+=("$dest")
     done
     log_message "dcroxide build succeeded."
 }
@@ -735,6 +891,7 @@ resolve_arti_version() {
     if [ "$ARTI_VER" = "latest" ]; then
         log_message "Fetching latest stable Arti version from crates.io..."
         ARTI_VER=$(https_curl "https://crates.io/api/v1/crates/arti" \
+            --max-filesize 5242880 \
             -H "User-Agent: node.dcr.pw-dcroxide-sh" \
             | jq -er '.crate.max_stable_version // .crate.max_version') \
             || die "Failed to resolve latest Arti version from crates.io (set ARTI_VERSION=${DEFAULT_ARTI_VERSION} to pin)."
@@ -748,11 +905,18 @@ resolve_arti_version() {
 
 arti_already_installed() {
     [ -x "${BIN_DIR}/arti" ] || return 1
+    local probe_user="$BUILD_USER" probe_home="$BUILD_HOME"
+    if id -u "$ARTI_USER" >/dev/null 2>&1 && [ -d "$ARTI_HOME" ]; then
+        probe_user="$ARTI_USER"
+        probe_home="$ARTI_HOME"
+    fi
     local first_line
-    first_line=$("${BIN_DIR}/arti" --version 2>/dev/null | head -n1) || return 1
+    first_line=$(run_as_user "$probe_user" "$probe_home" \
+        "${BIN_DIR}/arti" --version 2>/dev/null | head -n1) || return 1
     local escaped_ver="${ARTI_VER//./\\.}"
     grep -iqE "^arti[[:space:]]+${escaped_ver}([[:space:]]|\$)" <<<"$first_line" || return 1
-    "${BIN_DIR}/arti" hss --help >/dev/null 2>&1 || return 1
+    run_as_user "$probe_user" "$probe_home" \
+        "${BIN_DIR}/arti" hss --help >/dev/null 2>&1 || return 1
 }
 
 build_or_stage_arti() {
@@ -760,6 +924,8 @@ build_or_stage_arti() {
         log_message "Arti ${ARTI_VER} (with onion service support) is already installed; skipping build."
         return 0
     fi
+
+    prepare_build_env
 
     rm -rf "$ARTI_STAGE_DIR"
     install -d -m 0700 -o "$BUILD_USER" -g "$BUILD_USER" "$ARTI_STAGE_DIR" "$ARTI_TARGET_DIR"
@@ -782,11 +948,14 @@ build_or_stage_arti() {
         || die "Failed to build Arti ${ARTI_VER} from source."
 
     local built="${ARTI_STAGE_DIR}/bin/arti"
-    [ -x "$built" ] || die "Arti binary missing at ${built} after build."
-    run_as_user "$BUILD_USER" "$BUILD_HOME" "$built" hss --help >/dev/null 2>&1 \
-        || die "Built Arti binary lacks 'hss' onion-service support."
+    run_as_user "$BUILD_USER" "$BUILD_HOME" \
+        sh -c '[ -f "$1" ] && [ ! -L "$1" ] && [ -x "$1" ] && exec "$1" hss --help' sh "$built" >/dev/null 2>&1 \
+        || die "Built Arti binary missing or lacks 'hss' onion-service support at ${built}."
 
-    STAGED_ARTI_BIN="$built"
+    ensure_stage_dir
+    local dest="${STAGE_DIR}/arti"
+    stage_built_binary "$built" "$dest"
+    STAGED_ARTI_BIN="$dest"
     log_message "Arti ${ARTI_VER} build succeeded."
 }
 
@@ -804,11 +973,9 @@ setup_users_and_dirs() {
         log_message "User '${ARTI_USER}' already exists."
     fi
 
-    install -d -m 0700 -o "$ARTI_USER" -g "$ARTI_USER" "$ARTI_HOME"
-    install -d -m 0700 -o "$ARTI_USER" -g "$ARTI_USER" "$ARTI_CACHE"
+    ensure_owned_dir "$ARTI_HOME" 0700 "$ARTI_USER"
+    ensure_owned_dir "$ARTI_CACHE" 0700 "$ARTI_USER"
     install -d -m 0755 -o root -g root "$ARTI_CONF_DIR"
-    chown -R "${ARTI_USER}:${ARTI_USER}" "$ARTI_HOME" "$ARTI_CACHE"
-    chmod 0700 "$ARTI_HOME" "$ARTI_CACHE"
 
     # dcroxide service account and data directory.
     if ! group_exists "$DCROXIDE_USER"; then
@@ -828,14 +995,12 @@ setup_users_and_dirs() {
     if [ ! -d "$DCROXIDE_HOME" ] || [ -z "$(ls -A "$DCROXIDE_HOME" 2>/dev/null || true)" ]; then
         was_empty=1
     fi
-    mkdir -p "$DCROXIDE_HOME"
+    ensure_owned_dir "$DCROXIDE_HOME" 0700 "$DCROXIDE_USER"
     if [ "$was_empty" -eq 1 ] && command -v chattr >/dev/null 2>&1; then
         chattr +C "$DCROXIDE_HOME" 2>/dev/null || true
     fi
 
-    mkdir -p "${DCROXIDE_HOME}/logs/mainnet"
-    chown -R "${DCROXIDE_USER}:${DCROXIDE_USER}" "$DCROXIDE_HOME"
-    chmod 0700 "$DCROXIDE_HOME"
+    run_as_user "$DCROXIDE_USER" "$DCROXIDE_HOME" mkdir -p logs/mainnet
     log_message "Directories configured securely at ${DCROXIDE_HOME} and ${ARTI_HOME}."
 }
 
@@ -1039,7 +1204,7 @@ is_nonroutable() {
     expand_ipv6 "$addr" expanded || return 0
     local -a g=()
     IFS=':' read -ra g <<< "$expanded"
-    local g0=$((16#${g[0]})) g1=$((16#${g[1]}))
+    local g0=$((16#${g[0]})) g1=$((16#${g[1]})) g2=$((16#${g[2]})) g3=$((16#${g[3]})) g4=$((16#${g[4]})) g5=$((16#${g[5]}))
 
     # ::/96 covers unspecified (::), loopback (::1), and deprecated IPv4-compat.
     if [[ "${g[0]}:${g[1]}:${g[2]}:${g[3]}:${g[4]}:${g[5]}" == "0000:0000:0000:0000:0000:0000" ]]; then
@@ -1052,13 +1217,20 @@ is_nonroutable() {
         return $?
     fi
 
+    (( g0 == 0x0100 && g1 == 0x0000 && g2 == 0x0000 && g3 == 0x0000 )) && return 0         # RFC 6666 discard-only (100::/64)
+    (( g0 == 0x0064 && g1 == 0xff9b && g2 == 0x0000 && g3 == 0x0000 && g4 == 0x0000 && g5 == 0x0000 )) && return 0 # RFC 6052 NAT64 (64:ff9b::/96)
+    (( g0 == 0x0064 && g1 == 0xff9b && g2 == 0x0001 )) && return 0                         # RFC 8215 local-use NAT64 (64:ff9b:1::/48)
     (( (g0 & 0xfe00) == 0xfc00 )) && return 0                            # RFC 4193 ULA (fc00::/7)
     (( (g0 & 0xffc0) == 0xfe80 )) && return 0                            # RFC 4291 link-local (fe80::/10)
+    (( (g0 & 0xffc0) == 0xfec0 )) && return 0                            # RFC 3879 deprecated site-local (fec0::/10)
     (( (g0 & 0xff00) == 0xff00 )) && return 0                            # multicast (ff00::/8)
     (( g0 == 0x2002 )) && return 0                                       # RFC 3964 6to4 (2002::/16)
     (( g0 == 0x2001 && g1 == 0x0000 )) && return 0                       # RFC 4380 Teredo (2001::/32)
+    (( g0 == 0x2001 && g1 == 0x0002 && g2 == 0x0000 )) && return 0       # RFC 5180 benchmarking (2001:2::/48)
     (( g0 == 0x2001 && (g1 & 0xfff0) == 0x0010 )) && return 0            # RFC 4843 ORCHID (2001:10::/28)
+    (( g0 == 0x2001 && (g1 & 0xfff0) == 0x0020 )) && return 0            # RFC 7343 ORCHIDv2 (2001:20::/28)
     (( g0 == 0x2001 && g1 == 0x0db8 )) && return 0                       # RFC 3849 documentation (2001:db8::/32)
+    (( g0 == 0x3fff && (g1 & 0xf000) == 0x0000 )) && return 0            # RFC 9637 documentation (3fff::/20)
     return 1
 }
 
@@ -1184,8 +1356,11 @@ resolve_clearnet_external_ips() {
 
     if [ -n "${DCROXIDE_EXTERNAL_IP:-}" ]; then
         local normalized entry
+        local -a entries=()
         normalized="${DCROXIDE_EXTERNAL_IP//,/ }"
-        for entry in $normalized; do
+        IFS=' ' read -r -a entries <<< "$normalized"
+        for entry in ${entries[@]+"${entries[@]}"}; do
+            [ -n "$entry" ] || continue
             validate_external_ip_entry "$entry" \
                 || die "Invalid DCROXIDE_EXTERNAL_IP entry: '${entry}'"
             if { is_valid_ipv4 "$entry" || is_valid_ipv6 "$entry"; } && is_nonroutable "$entry"; then
@@ -1213,16 +1388,36 @@ resolve_clearnet_external_ips() {
 }
 
 write_dcroxide_config() {
-    if [ -L "$DCROXIDE_CONF" ]; then
-        die "${DCROXIDE_CONF} is a symlink; refusing to read or overwrite it."
-    fi
-    if [ -f "$DCROXIDE_CONF" ] && ! grep -qF "$DCROXIDE_CONF_MARKER" "$DCROXIDE_CONF"; then
-        log_message "${DCROXIDE_CONF} was customized manually; leaving it untouched."
-        if ! grep -qF "$ONION_ADDR" "$DCROXIDE_CONF"; then
+    # Inspect and read DCROXIDE_CONF strictly as DCROXIDE_USER so root never
+    # opens or races symlinks inside a directory owned by the service account.
+    local conf_state=0
+    run_as_user "$DCROXIDE_USER" "$DCROXIDE_HOME" \
+        sh -c '
+            conf="$1" marker="$2" onion="$3"
+            if [ -L "$conf" ]; then exit 10; fi
+            if [ ! -e "$conf" ]; then exit 0; fi
+            if [ ! -f "$conf" ]; then exit 11; fi
+            if ! grep -qF -- "$marker" "$conf"; then
+                if grep -qF -- "$onion" "$conf"; then exit 20; else exit 21; fi
+            fi
+            exit 0
+        ' sh "$DCROXIDE_CONF" "$DCROXIDE_CONF_MARKER" "$ONION_ADDR" || conf_state=$?
+
+    case "$conf_state" in
+        0)  ;;
+        10) die "${DCROXIDE_CONF} is a symlink; refusing to read or overwrite it." ;;
+        11) die "${DCROXIDE_CONF} is not a regular file; refusing to read or overwrite it." ;;
+        20)
+            log_message "${DCROXIDE_CONF} was customized manually; leaving it untouched."
+            return 0
+            ;;
+        21)
+            log_message "${DCROXIDE_CONF} was customized manually; leaving it untouched."
             log_message "Note: add 'externalip=${ONION_ADDR}' and 'onion=127.0.0.1:${SOCKS_PORT}' to ${DCROXIDE_CONF} to advertise your Tor v3 address."
-        fi
-        return 0
-    fi
+            return 0
+            ;;
+        *)  die "Failed to inspect ${DCROXIDE_CONF} (exit ${conf_state})." ;;
+    esac
 
     local staged="${TMP_DIR}/dcroxide.conf"
     {
@@ -1260,7 +1455,8 @@ EOF
         printf 'externalip=%s\n' "$ONION_ADDR"
     } > "$staged"
 
-    if [ -f "$DCROXIDE_CONF" ] && cmp -s "$staged" "$DCROXIDE_CONF"; then
+    if run_as_user "$DCROXIDE_USER" "$DCROXIDE_HOME" \
+        sh -c '[ -f "$1" ] && [ ! -L "$1" ] && cmp -s - "$1"' sh "$DCROXIDE_CONF" < "$staged"; then
         log_message "dcroxide configuration at ${DCROXIDE_CONF} is up to date."
     else
         # Write and rename as DCROXIDE_USER so root never creates files inside
@@ -1472,7 +1668,8 @@ EOF
     if [ -f "$unit" ] && cmp -s "$staged" "$unit"; then
         log_message "arti systemd unit is up to date."
     else
-        install -m 0644 -o root -g root "$staged" "$unit"
+        install -m 0644 -o root -g root "$staged" "/etc/systemd/system/.arti.service.new"
+        mv -f "/etc/systemd/system/.arti.service.new" "$unit"
         NEEDS_ARTI_RESTART=1
         log_message "arti systemd unit installed/updated."
     fi
@@ -1517,7 +1714,8 @@ EOF
     if [ -f "$unit" ] && cmp -s "$staged" "$unit"; then
         log_message "dcroxide systemd unit is up to date."
     else
-        install -m 0644 -o root -g root "$staged" "$unit"
+        install -m 0644 -o root -g root "$staged" "/etc/systemd/system/.dcroxide.service.new"
+        mv -f "/etc/systemd/system/.dcroxide.service.new" "$unit"
         NEEDS_DCROXIDE_RESTART=1
         log_message "dcroxide systemd unit installed/updated."
     fi
@@ -1623,7 +1821,12 @@ start_or_restart_unit() {
     done
 
     log_message "${unit} failed to start; recent journal entries follow:"
-    journalctl -u "$unit" -n 25 --no-pager 2>/dev/null | tee -a "$LOG_FILE" >&2 || true
+    local jout
+    jout=$(journalctl -u "$unit" -n 25 --no-pager 2>/dev/null || true)
+    if [ -n "$jout" ]; then
+        printf '%s\n' "$jout" >&2
+        printf '%s\n' "$jout" | append_log 2>/dev/null || true
+    fi
     die "${unit} failed to start. Inspect with: journalctl -u ${unit%.service} -e"
 }
 
@@ -1671,12 +1874,10 @@ main() {
     require_systemd
 
     umask 022
-    if [ -L "$LOG_FILE" ]; then
-        echo "ERROR: Refusing to follow symlink at ${LOG_FILE}." >&2
+    if [ -L "$LOG_FILE" ] || ! append_log </dev/null 2>/dev/null; then
+        echo "ERROR: Refusing to follow symlink or unable to open ${LOG_FILE}." >&2
         exit 1
     fi
-    touch "$LOG_FILE"
-    chmod 644 "$LOG_FILE"
     log_message "Starting dcroxide + Arti node setup..."
 
     TMP_DIR=$(mktemp -d)
@@ -1688,11 +1889,10 @@ main() {
     install_dependencies
     detect_arch
     setup_build_user
-    ensure_rust_toolchain
-    configure_cargo_jobs
 
     # Fetch and compile while any existing services stay up, so a build failure
-    # never costs downtime.
+    # never costs downtime. The Rust toolchain is prepared lazily only if a
+    # build is actually needed.
     sync_dcroxide_source
     build_or_stage_dcroxide
     resolve_arti_version

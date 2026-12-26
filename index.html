@@ -17,11 +17,14 @@
 #   curl -fsSL https://node.dcr.pw | sudo env DCR_VERSION=v2.1.5 bash):
 #   DCR_VERSION=v2.1.5        Pin a specific release instead of "latest"
 #   DCR_SKIP_REINSTALL=1      Skip the download and check when that version is already present
+#   DCR_ALLOW_DOWNGRADE=1     Allow downgrading when following "latest" releases
 #   DCR_SKIP_GPG=1            Skip GPG signature verification (NOT recommended)
 #   DCR_SKIP_SPACE_CHECK=1    Skip the free-disk-space preflight check
 #   GITHUB_TOKEN=...          Avoid GitHub API rate limits (60 req/hr unauthenticated)
 
 set -Eeuo pipefail
+
+export LC_ALL=C
 
 # --- Configuration ---
 readonly DCR_USER="decred"
@@ -33,6 +36,7 @@ readonly BIN_DIR="/usr/local/bin"
 # toward it, so a synced node only has to keep MIN_FREE_GB of headroom.
 readonly MIN_DISK_GB=20
 readonly MIN_FREE_GB=3
+readonly MIN_TMP_MB=256
 # Decred Release signing key (primary key fingerprint). The full public key is
 # embedded below and re-verified against this fingerprint at runtime.
 readonly DCR_RELEASE_FPR="FD13B6835E248FAF4BD1838D6DF634AA7608AF04"
@@ -161,8 +165,15 @@ DCR_PUBKEY_EOF
 
 
 # --- Functions ---
+append_log() {
+    dd of="$LOG_FILE" oflag=append,nofollow conv=notrunc status=none
+}
+
 log_message() {
-    echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" | tee -a "$LOG_FILE"
+    local line
+    line="$(date '+%Y-%m-%d %H:%M:%S') - $1"
+    printf '%s\n' "$line"
+    printf '%s\n' "$line" | append_log
 }
 
 die() {
@@ -184,7 +195,13 @@ cleanup() {
     set +e
     trap - ERR
 
-    rm -f "${BIN_DIR}/.dcrd.new" "${BIN_DIR}/.dcrctl.new" "${BIN_DIR}/.dcrwallet.new" "${BIN_DIR}/.decred.sh.new" 2>/dev/null || true
+    rm -f \
+        "${BIN_DIR}/.dcrd.new" \
+        "${BIN_DIR}/.dcrctl.new" \
+        "${BIN_DIR}/.dcrwallet.new" \
+        "${BIN_DIR}/.decred.sh.new" \
+        "/etc/systemd/system/.dcrd.service.new" \
+        2>/dev/null || true
     # A failure or signal after the node was stopped must not leave it offline.
     # start_service clears STOPPED_SERVICE before restarting, so if it is still
     # 1 here we aborted early (checking $? is unreliable on SIGINT/SIGTERM/SIGHUP).
@@ -232,7 +249,7 @@ check_disk_space() {
         log_message "Skipping disk space check (DCR_SKIP_SPACE_CHECK=1)."
         return 0
     fi
-    local target avail_gb chain_gb need_gb
+    local target avail_gb chain_gb need_gb data_mount
     # Measure the filesystem the chain actually lives on: $DCR_HOME once it
     # exists (it may be its own mount), otherwise the parent it will go in.
     if [ -d "$DCR_HOME" ]; then
@@ -241,6 +258,7 @@ check_disk_space() {
         target=$(dirname "$DCR_HOME")
     fi
     avail_gb=$(df -Pk "$target" 2>/dev/null | awk 'NR==2 {print int($4/1024/1024)}') || true
+    data_mount=$(df -Pk "$target" 2>/dev/null | awk 'NR==2 {print $6}') || true
     if [ -z "${avail_gb:-}" ]; then
         log_message "Warning: could not determine free space on ${target}; continuing."
         return 0
@@ -271,6 +289,19 @@ check_disk_space() {
         log_message "Disk space check passed (${avail_gb} GB free on ${target}, ${chain_gb} GB already used by existing chain data)."
     else
         log_message "Disk space check passed (${avail_gb} GB free on ${target})."
+    fi
+
+    # If TMP_DIR sits on a separate mount (e.g., RAM-backed /tmp tmpfs), verify
+    # room to download and extract the release tarball.
+    if [ -n "${TMP_DIR:-}" ] && [ -d "$TMP_DIR" ]; then
+        local tmp_mount tmp_avail_mb
+        tmp_mount=$(df -Pk "$TMP_DIR" 2>/dev/null | awk 'NR==2 {print $6}') || true
+        if [ -n "${tmp_mount:-}" ] && [ "$tmp_mount" != "${data_mount:-}" ]; then
+            tmp_avail_mb=$(df -Pk "$TMP_DIR" 2>/dev/null | awk 'NR==2 {print int($4/1024)}') || true
+            if [ -n "${tmp_avail_mb:-}" ] && [ "$tmp_avail_mb" -lt "$MIN_TMP_MB" ]; then
+                die "Only ${tmp_avail_mb} MiB free on ${TMP_DIR} (staging mount); at least ${MIN_TMP_MB} MiB is needed to download and extract release binaries. Free up space, set TMPDIR, or set DCR_SKIP_SPACE_CHECK=1."
+            fi
+        fi
     fi
 }
 
@@ -327,7 +358,13 @@ install_dependencies() {
     log_message "Checking required dependencies..."
     local required=(curl jq gpg tar sha256sum find install)
     local missing_pkgs=()
-    local cmd pkg
+    local cmd pkg need_ca_certs=0
+
+    # Minimal container images sometimes lack root CA certificates.
+    if [ ! -d /etc/ssl/certs ] || [ -z "$(ls -A /etc/ssl/certs 2>/dev/null || true)" ]; then
+        missing_pkgs+=(ca-certificates)
+        need_ca_certs=1
+    fi
 
     for cmd in "${required[@]}"; do
         if command -v "$cmd" >/dev/null 2>&1; then
@@ -350,6 +387,9 @@ install_dependencies() {
         for cmd in "${required[@]}"; do
             command -v "$cmd" >/dev/null 2>&1 || die "Failed to install '$cmd'."
         done
+        if [ "$need_ca_certs" -eq 1 ] && { [ ! -d /etc/ssl/certs ] || [ -z "$(ls -A /etc/ssl/certs 2>/dev/null || true)" ]; }; then
+            die "Failed to install 'ca-certificates' (/etc/ssl/certs is still empty)."
+        fi
         log_message "All dependencies installed successfully."
     fi
 
@@ -363,6 +403,9 @@ install_dependencies() {
     if ! id -u "$DCR_USER" >/dev/null 2>&1; then
         command -v useradd >/dev/null 2>&1 \
             || die "'useradd' is missing. Install it (package 'passwd', 'shadow-utils' or 'shadow') and rerun."
+    fi
+    if ! command -v runuser >/dev/null 2>&1 && ! command -v su >/dev/null 2>&1; then
+        die "Neither 'runuser' nor 'su' is installed; one is required to run unprivileged directory and version checks."
     fi
 
     install_sudo_if_missing
@@ -393,6 +436,53 @@ detect_arch() {
     log_message "Detected architecture: $machine ($ARCH)"
 }
 
+sh_quote() {
+    printf "'%s'" "${1//\'/\'\\\'\'}"
+}
+
+run_as_user() {
+    local user="$1" home="$2"
+    shift 2
+    local -a base_env=(
+        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        "HOME=${home}"
+        "USER=${user}"
+        "LOGNAME=${user}"
+        "LC_ALL=C"
+    )
+    local var
+    for var in http_proxy https_proxy all_proxy no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY SSL_CERT_FILE SSL_CERT_DIR; do
+        if [ -n "${!var:-}" ]; then
+            base_env+=("${var}=${!var}")
+        fi
+    done
+
+    if command -v runuser >/dev/null 2>&1; then
+        ( cd "$home" && runuser -u "$user" -- env -i "${base_env[@]}" "$@" )
+    else
+        local cmd arg
+        cmd="cd $(sh_quote "$home") && exec env -i"
+        for arg in "${base_env[@]}" "$@"; do
+            cmd+=" $(sh_quote "$arg")"
+        done
+        su -s /bin/sh "$user" -c "$cmd"
+    fi
+}
+
+ensure_owned_dir() {
+    local dir="$1" mode="$2" user="$3"
+    local need_chown=0
+    if [ -d "$dir" ]; then
+        local owner
+        owner=$(stat -c '%U:%G' "$dir" 2>/dev/null || true)
+        [ "$owner" = "${user}:${user}" ] || need_chown=1
+    fi
+    install -d -m "$mode" -o "$user" -g "$user" "$dir"
+    if [ "$need_chown" -eq 1 ]; then
+        chown -R "${user}:${user}" "$dir"
+    fi
+}
+
 # Wrapper around curl. Sends the GitHub token only to the API host: release
 # assets are public and redirect cross-host, where an Authorization header is
 # useless at best (modern curl strips it; old curl would leak it).
@@ -403,7 +493,7 @@ gh_curl() {
     local url="$1"; shift
     # --speed-*: give up on a transfer that stalls (under 1 KB/s for 60s)
     # instead of hanging forever; a merely slow one is left alone.
-    local -a opts=(-sSfL --proto '=https' --proto-redir '=https' --retry 3
+    local -a opts=(-sSfL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3
                    --connect-timeout 15 --speed-limit 1024 --speed-time 60)
     if [ -n "${GITHUB_TOKEN:-}" ] && [[ "$url" == https://api.github.com/* ]]; then
         if [[ "$GITHUB_TOKEN" == *$'\r'* || "$GITHUB_TOKEN" == *$'\n'* ]]; then
@@ -417,6 +507,67 @@ gh_curl() {
     curl "${opts[@]}" "$@" "$url"
 }
 
+# Returns 0 if semver $1 is strictly less than $2 (MAJOR.MINOR.PATCH[-prerelease]).
+semver_lt() {
+    local a="$1" b="$2"
+    local a_core="${a%%-*}" b_core="${b%%-*}"
+    local a_pre="" b_pre=""
+    [[ "$a" == *-* ]] && a_pre="${a#*-}"
+    [[ "$b" == *-* ]] && b_pre="${b#*-}"
+
+    local -a ac=() bc=()
+    IFS='.' read -r -a ac <<< "$a_core"
+    IFS='.' read -r -a bc <<< "$b_core"
+    local i
+    for i in 0 1 2; do
+        local av=$((10#${ac[i]:-0})) bv=$((10#${bc[i]:-0}))
+        if (( av < bv )); then return 0; fi
+        if (( av > bv )); then return 1; fi
+    done
+
+    # Equal core version: a prerelease is always older than a final release.
+    if [ -z "$a_pre" ] && [ -z "$b_pre" ]; then return 1; fi
+    if [ -n "$a_pre" ] && [ -z "$b_pre" ]; then return 0; fi
+    if [ -z "$a_pre" ] && [ -n "$b_pre" ]; then return 1; fi
+
+    local -a ap=() bp=()
+    IFS='.' read -r -a ap <<< "$a_pre"
+    IFS='.' read -r -a bp <<< "$b_pre"
+    local len=${#ap[@]}
+    (( ${#bp[@]} > len )) && len=${#bp[@]}
+    for (( i = 0; i < len; i++ )); do
+        if [ "$i" -ge "${#ap[@]}" ]; then return 0; fi
+        if [ "$i" -ge "${#bp[@]}" ]; then return 1; fi
+        local x="${ap[i]}" y="${bp[i]}"
+        if [[ "$x" =~ ^[0-9]+$ ]] && [[ "$y" =~ ^[0-9]+$ ]]; then
+            if (( 10#$x < 10#$y )); then return 0; fi
+            if (( 10#$x > 10#$y )); then return 1; fi
+        elif [[ "$x" =~ ^[0-9]+$ ]]; then
+            return 0
+        elif [[ "$y" =~ ^[0-9]+$ ]]; then
+            return 1
+        elif [[ "$x" < "$y" ]]; then
+            return 0
+        elif [[ "$x" > "$y" ]]; then
+            return 1
+        fi
+    done
+    return 1
+}
+
+# Print the currently installed dcrd semver (without leading "v"), probing
+# unprivileged as DCR_USER so root never executes the daemon binary.
+installed_dcrd_version() {
+    [ -x "${BIN_DIR}/dcrd" ] || return 1
+    id -u "$DCR_USER" >/dev/null 2>&1 || return 1
+    [ -d "$DCR_HOME" ] || return 1
+    local current
+    current=$(run_as_user "$DCR_USER" "$DCR_HOME" "${BIN_DIR}/dcrd" --version 2>/dev/null \
+        | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' | head -n1) || true
+    [ -n "$current" ] || return 1
+    printf '%s\n' "$current"
+}
+
 resolve_version() {
     if [ -n "${DCR_VERSION:-}" ]; then
         VERSION="$DCR_VERSION"
@@ -428,20 +579,29 @@ resolve_version() {
         log_message "Fetching the latest Decred version..."
         # `|| die` keeps a curl failure (e.g. a 403 rate limit) from tripping
         # `set -e` before we can print a useful message; `jq -e` catches null.
-        VERSION=$(gh_curl "https://api.github.com/repos/${GH_REPO}/releases/latest" | jq -er '.tag_name') \
+        VERSION=$(gh_curl "https://api.github.com/repos/${GH_REPO}/releases/latest" --max-filesize 5242880 | jq -er '.tag_name') \
             || die "Could not fetch the latest version tag from GitHub (rate limited? set GITHUB_TOKEN)."
         log_message "Latest version is $VERSION"
     fi
 
     [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]] \
         || die "Invalid version tag: '${VERSION}' (expected e.g. v2.1.5)."
+
+    # Refuse silent downgrades when following "latest"; explicit DCR_VERSION
+    # pins or DCR_ALLOW_DOWNGRADE=1 still permit downgrading.
+    if [ -z "${DCR_VERSION:-}" ] && [ "${DCR_ALLOW_DOWNGRADE:-0}" != "1" ]; then
+        local current=""
+        current=$(installed_dcrd_version 2>/dev/null || true)
+        if [ -n "$current" ] && semver_lt "${VERSION#v}" "$current"; then
+            die "Refusing to downgrade dcrd from v${current} to ${VERSION} automatically. Pass DCR_VERSION=${VERSION} (or DCR_ALLOW_DOWNGRADE=1) to downgrade explicitly."
+        fi
+    fi
 }
 
 # Returns 0 if the requested version is already installed.
 already_installed() {
-    [ -x "${BIN_DIR}/dcrd" ] || return 1
-    local current
-    current=$("${BIN_DIR}/dcrd" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' | head -n1) || true
+    local current=""
+    current=$(installed_dcrd_version 2>/dev/null || true)
     [ -n "$current" ] && [ "$current" = "${VERSION#v}" ]
 }
 
@@ -482,7 +642,7 @@ download_and_verify() {
 
     # --- Step 2: Download tarball and verify SHA-256 against manifest ------
     log_message "Downloading $tarball..."
-    gh_curl "${base}/${tarball}" -o "${TMP_DIR}/${tarball}" \
+    gh_curl "${base}/${tarball}" --max-filesize 268435456 -o "${TMP_DIR}/${tarball}" \
         || die "Failed to download binaries from ${base}/${tarball}"
 
     log_message "Verifying checksum..."
@@ -576,7 +736,7 @@ install_binaries() {
     # so a copy failure (e.g. ENOSPC) never leaves a mixed-version set.
     for path in "${STAGED_BINS[@]}"; do
         b="${path##*/}"
-        install -m 0755 "$path" "${BIN_DIR}/.${b}.new"
+        install -m 0755 -o root -g root "$path" "${BIN_DIR}/.${b}.new"
     done
     for path in "${STAGED_BINS[@]}"; do
         b="${path##*/}"
@@ -611,9 +771,8 @@ setup_user_and_dirs() {
         log_message "User '$DCR_USER' already exists."
     fi
 
-    mkdir -p "$DCR_HOME/logs/mainnet"
-    chown -R "${DCR_USER}:${DCR_USER}" "$DCR_HOME"
-    chmod 700 "$DCR_HOME"
+    ensure_owned_dir "$DCR_HOME" 0700 "$DCR_USER"
+    run_as_user "$DCR_USER" "$DCR_HOME" mkdir -p logs/mainnet
     log_message "Data directory configured securely at $DCR_HOME"
 }
 
@@ -787,7 +946,8 @@ EOF
     if [ -f "$unit" ] && cmp -s "$staged" "$unit"; then
         log_message "Systemd unit is up to date."
     else
-        install -m 0644 "$staged" "$unit"
+        install -m 0644 -o root -g root "$staged" "/etc/systemd/system/.dcrd.service.new"
+        mv -f "/etc/systemd/system/.dcrd.service.new" "$unit"
         NEEDS_RESTART=1
         log_message "Systemd unit installed/updated."
     fi
@@ -840,7 +1000,7 @@ echo "  sudo journalctl -u dcrd -f" >&2
 echo "  sudo tail -f $LOG_FILE" >&2
 exit 1
 EOF
-    install -m 0755 "$staged" "${BIN_DIR}/.decred.sh.new"
+    install -m 0755 -o root -g root "$staged" "${BIN_DIR}/.decred.sh.new"
     mv -f "${BIN_DIR}/.decred.sh.new" "${BIN_DIR}/decred.sh"
 }
 
@@ -877,7 +1037,12 @@ start_service() {
     done
 
     log_message "dcrd service failed to start; recent journal entries follow:"
-    journalctl -u dcrd.service -n 25 --no-pager 2>/dev/null | tee -a "$LOG_FILE" >&2 || true
+    local jout
+    jout=$(journalctl -u dcrd.service -n 25 --no-pager 2>/dev/null || true)
+    if [ -n "$jout" ]; then
+        printf '%s\n' "$jout" >&2
+        printf '%s\n' "$jout" | append_log 2>/dev/null || true
+    fi
     die "dcrd service failed to start. Inspect with: journalctl -u dcrd -e"
 }
 
@@ -903,12 +1068,10 @@ main() {
     require_systemd
 
     umask 022
-    if [ -L "$LOG_FILE" ]; then
-        echo "ERROR: Refusing to follow symlink at ${LOG_FILE}." >&2
+    if [ -L "$LOG_FILE" ] || ! append_log </dev/null 2>/dev/null; then
+        echo "ERROR: Refusing to follow symlink or unable to open ${LOG_FILE}." >&2
         exit 1
     fi
-    touch "$LOG_FILE"
-    chmod 644 "$LOG_FILE"
     log_message "Starting Decred node setup..."
 
     # Created up front: also used to stage the systemd unit on rerun paths.
